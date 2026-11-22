@@ -1,0 +1,195 @@
+---
+title: Stat5702 -Name of Prompt-
+format: pdf
+execute:
+  echo: false
+  warning: false
+  message: false
+  fig-width: 9
+  fig-height: 5
+---
+
+```{r}
+
+library(sf)
+library(tidyverse)
+library(tigris)
+options(tigris_use_cache = TRUE)
+
+
+```
+
+```{r}
+
+bronx_tlc_311 <- read_csv("Bronx_311_TLC.csv")
+
+housing_complaints <- read_csv("Housing_Mantenance_Complaints.csv")
+
+vehicular_sirta <- read_csv("SIRTA.csv")
+
+ems_response <- read_csv("Emergency_Response_Incidents.csv")
+
+nyc_zctas <- zctas(
+  year = 2010,
+  starts_with = c("100", "101", "102", "103", "104", "110", "111", "112", "113", "114", "116")
+)
+
+nyc_map <- read_sf("Zip_Code_Map/map.shp")
+```
+
+```{r}
+
+clean_zip <- function(x) {
+  x <- as.character(x)
+  x <- stringr::str_extract(x, "\\d{5}")
+  x <- stringr::str_pad(x, width = 5, side = "left", pad = "0")
+  x
+}
+
+clean_zip(c("10451", "10452", "10001", NA))
+```
+
+```{r}
+
+#glimpse(bronx_tlc_311)
+tlc_summary <- bronx_tlc_311 %>%
+  mutate(
+    cr_date = as.Date(`Created Date`, format = "%Y %b %d %I:%M:%S %p"),
+    cl_date = as.Date(`Closed Date`, format = "%Y %b %d %I:%M:%S %p"),
+    zip_data = clean_zip(`Incident Zip`)
+  ) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(
+    tlc_complaints = n(),
+    avg_days_open = mean(as.numeric(cl_date - cr_date), na.rm = TRUE)
+  )
+
+#glimpse(housing_complaints)
+housing_summary <- housing_complaints %>%
+  mutate(
+    r_date = as.Date(`Received Date`, format = "%m/%d/%Y"),
+    zip_data = clean_zip(`Post Code`)
+  ) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(
+    housing_complaints = n()
+  )
+
+#glimpse(vehicular_sirta)
+sirta_summary <- vehicular_sirta %>%
+  mutate(
+    cra_date = as.Date(`Crash Date`, format = "%m/%d/%Y"),
+    zip_data = clean_zip(ZipCode)
+  ) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(
+    crashes = n()
+  )
+```
+
+```{r}
+
+# convert dataframe to sf points object
+ems_response_sf <- st_as_sf(
+  ems_response %>%
+    filter(!is.na(Longitude), !is.na(Latitude)),
+  coords=c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+nyc_map_with_boro <- nyc_map %>%
+  mutate(
+    zip_prefix = substr(as.character(modzcta), 1, 3),
+    borough = case_when(
+      zip_prefix %in% c("100", "101", "102") ~ "Manhattan",
+      zip_prefix == "103" ~ "Staten Island",
+      zip_prefix == "104" ~ "Bronx",
+      zip_prefix == "112" ~ "Brooklyn",
+      zip_prefix %in% c("111", "113", "114", "116") ~ "Queens",
+      modzcta %in% c("11001", "11004", "11005", "11040") ~ "Queens",
+      # fixed exceptions
+      modzcta == "10463" ~ "Manhattan",
+      modzcta == "11385" ~ "Brooklyn",
+      modzcta == "11208" ~ "Manhattan",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(borough != "Other")
+
+# spatial join
+ems_response_sf <- st_transform(ems_response_sf, st_crs(nyc_map_with_boro))
+
+points_joined <- st_join(
+  ems_response_sf,
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+ems_summary <- points_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    ems_incidents = n(),
+    .groups = "drop"
+  )
+
+borough_borders <- nyc_map_with_boro %>%
+  group_by(borough) %>%
+  summarise(.groups = "drop")
+```
+
+```{r}
+
+combined_data <- tlc_summary %>%
+  full_join(housing_summary, by = "zip_data") %>%
+  full_join(sirta_summary, by = "zip_data") %>%
+  full_join(ems_summary, by = "zip_data") %>%
+  arrange(zip_data)
+```
+
+```{r}
+summary(combined_data)
+```
+
+```{r}
+
+map_data <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_data, by = "zip_data")
+
+# Borough boundaries
+borough_borders <- nyc_map_with_boro %>%
+  group_by(borough) %>%
+  summarise(.groups = "drop")
+
+ggplot(map_data) +
+  geom_sf(aes(fill = ems_incidents), color = "white", linewidth = 0.1) +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_viridis_c(
+    na.value = "grey90",
+    labels = scales::comma,
+    name = "EMS Incidents"
+  ) +
+  labs(
+    title = "EMS Incidents by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+
+```

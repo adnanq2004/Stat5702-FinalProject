@@ -45,8 +45,6 @@ clean_zip <- function(x) {
   x <- stringr::str_pad(x, width = 5, side = "left", pad = "0")
   x
 }
-
-clean_zip(c("10451", "10452", "10001", NA))
 ```
 
 ```{r}
@@ -76,18 +74,6 @@ housing_summary <- housing_complaints %>%
   summarise(
     housing_complaints = n()
   )
-
-#glimpse(vehicular_sirta)
-sirta_summary <- vehicular_sirta %>%
-  mutate(
-    cra_date = as.Date(`Crash Date`, format = "%m/%d/%Y"),
-    zip_data = clean_zip(ZipCode)
-  ) %>%
-  filter(!is.na(zip_data), zip_data!="") %>%
-  group_by(zip_data) %>%
-  summarise(
-    crashes = n()
-  )
 ```
 
 ```{r}
@@ -95,6 +81,14 @@ sirta_summary <- vehicular_sirta %>%
 # convert dataframe to sf points object
 ems_response_sf <- st_as_sf(
   ems_response %>%
+    filter(!is.na(Longitude), !is.na(Latitude)),
+  coords=c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+vehicular_sirta_sf <- st_as_sf(
+  vehicular_sirta %>%
     filter(!is.na(Longitude), !is.na(Latitude)),
   coords=c("Longitude", "Latitude"),
   crs = 4326,
@@ -123,13 +117,21 @@ nyc_map_with_boro <- nyc_map %>%
 # spatial join
 ems_response_sf <- st_transform(ems_response_sf, st_crs(nyc_map_with_boro))
 
-points_joined <- st_join(
+vehicular_sirta_sf <- st_transform(vehicular_sirta_sf, st_crs(nyc_map_with_boro))
+
+ems_joined <- st_join(
   ems_response_sf,
   nyc_map_with_boro %>% select(modzcta, borough),
   join = st_within
 )
 
-ems_summary <- points_joined %>%
+sirta_joined <- st_join(
+  vehicular_sirta_sf,
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+ems_summary <- ems_joined %>%
   st_drop_geometry() %>%
   filter(!is.na(modzcta)) %>%
   mutate(zip_data = clean_zip(modzcta)) %>%
@@ -139,9 +141,51 @@ ems_summary <- points_joined %>%
     .groups = "drop"
   )
 
-borough_borders <- nyc_map_with_boro %>%
-  group_by(borough) %>%
-  summarise(.groups = "drop")
+sirta_summary <- sirta_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    crashes = n(),
+    .groups = "drop"
+  )
+```
+
+```{r}
+
+bronx_zipcodes <- nyc_map_with_boro %>%
+  filter(borough == "Bronx") %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
+#view(bronx_zipcodes)
+
+brooklyn_zipcodes <- nyc_map_with_boro %>%
+  filter(borough == "Brooklyn") %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
+queens_zipcodes <- nyc_map_with_boro %>%
+  filter(borough == "Queens") %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
+manhattan_zipcodes <- nyc_map_with_boro %>%
+  filter(borough == "Manhattan") %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
+staten_zipcodes <- nyc_map_with_boro %>%
+  filter(borough == "Staten Island") %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
+not_bronx_zipcodes <- nyc_map_with_boro %>%
+  filter(!(borough == "Bronx")) %>%
+  st_drop_geometry() %>%
+  distinct(modzcta)
+
 ```
 
 ```{r}
@@ -154,7 +198,9 @@ combined_data <- tlc_summary %>%
 ```
 
 ```{r}
-summary(combined_data)
+#summary(combined_data)
+
+#view(combined_data)
 ```
 
 ```{r}
@@ -170,19 +216,31 @@ borough_borders <- nyc_map_with_boro %>%
 
 ggplot(map_data) +
   geom_sf(aes(fill = ems_incidents), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "Crashes") +
   geom_sf(
     data = borough_borders,
     fill = NA,
     color = "black",
     linewidth = 0.5
   ) +
-  scale_fill_viridis_c(
-    na.value = "grey90",
-    labels = scales::comma,
-    name = "EMS Incidents"
-  ) +
   labs(
     title = "EMS Incidents by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+
+ggplot(map_data) +
+  geom_sf(aes(fill = crashes), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "Crashes") +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  labs(
+    title = "Crashes by ZIP Code",
     subtitle = "New York City",
     caption = "Grey areas indicate missing data."
   ) +
@@ -192,4 +250,94 @@ ggplot(map_data) +
 
 ```{r}
 
+# aiming to merge EMS data and SIRTA data
+# observe relationship between quantity of crashes and EMS activity (quantity of EMS calls)
+# sirta_summary
+# ems_summary
+
+
+EMS_and_SIRTA <- sirta_summary %>%
+  full_join(ems_summary, by = "zip_data") %>%
+  arrange(zip_data) %>% 
+  mutate(
+    crashes_scaled = scales::rescale(crashes, to = c(0, 1)),
+    ems_scaled = scales::rescale(ems_incidents, to = c(0, 1))
+  )
+
+#glimpse(EMS_and_SIRTA)
+EMS_and_SIRTA_clean <- EMS_and_SIRTA %>%
+  filter(
+    !is.na(crashes_scaled),
+    !is.na(ems_scaled),
+    is.finite(crashes_scaled),
+    is.finite(ems_scaled)
+  )
+
+# visualize with scatterplot
+
+ggplot(EMS_and_SIRTA_clean, aes(x = crashes_scaled, y = ems_scaled)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Scaled Relationship Between Crashes and EMS Activity",
+    x = "Scaled Crash Counts",
+    y = "Scaled EMS Incident Counts"
+  ) +
+  theme_minimal()
+cor.test(
+  EMS_and_SIRTA_clean$crashes_scaled,
+  EMS_and_SIRTA_clean$ems_scaled,
+  method = "spearman",
+  exact = FALSE
+)
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  EMS_and_SIRTA_boro <- EMS_and_SIRTA_clean %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  p <- ggplot(EMS_and_SIRTA_boro, aes(x = crashes_scaled, y = ems_scaled)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste("Scaled Relationship Between Crashes and EMS Activity\nin", b),
+      x = "Scaled Crash Counts",
+      y = "Scaled EMS Incident Counts"
+    ) +
+    theme_minimal()
+  suppressMessages(print(p))
+  
+  EMS_and_SIRTA_map <- nyc_map_with_boro %>%
+    left_join(EMS_and_SIRTA_boro, by = c("modzcta" = "zip_data"))
+  pa <- ggplot(EMS_and_SIRTA_map %>% filter(borough == b)) +
+    geom_sf(aes(fill = crashes_scaled), color = "white", linewidth = 0.3) +
+    scale_fill_distiller(
+      palette = "Blues",
+      direction = 1,
+      name = "Crashes"
+    ) +
+    labs(
+      title = paste("Vehicular Crashes Across the", b),
+      subtitle = "Distribution by ZIP code"
+    ) +
+    theme_minimal()
+  suppressMessages(print(pa))
+  pb <- ggplot(EMS_and_SIRTA_map %>% filter(borough == b)) +
+    geom_sf(aes(fill = ems_scaled), color = "white", linewidth = 0.3) +
+    scale_fill_distiller(
+      palette = "Blues",
+      direction = 1,
+      name = "Crashes"
+    ) +
+    labs(
+      title = paste("EMS Incidents Across the", b),
+      subtitle = "Distribution by ZIP code"
+    ) +
+    theme_minimal()
+  suppressMessages(print(pb))
+}
 ```

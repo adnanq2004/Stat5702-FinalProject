@@ -101,6 +101,13 @@ housing_summary <- housing_complaints %>%
     housing_complaints = n()
   )
 
+ems_response <- ems_response %>%
+  mutate(
+    cr_date = as.Date(`Creation Date`, format = "%Y %b %d %I:%M:%S %p"),
+    cl_date = as.Date(`Closed Date`, format = "%Y %b %d %I:%M:%S %p"),
+    time_taken = as.numeric(cl_date - cr_date),
+    report_status = if_else(is.na(cl_date),"Not Closed","Closed")
+  )
 ```
 
 ```{r}
@@ -184,6 +191,20 @@ ems_summary <- ems_joined %>%
     .groups = "drop"
   )
 
+ems_time_summary <- ems_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    median_response_time = median(time_taken, na.rm = TRUE),
+    mean_response_time = mean(time_taken, na.rm = TRUE),
+    closed_reports = sum(!is.na(time_taken)),
+    open_reports = sum(is.na(time_taken)),
+    total_reports = n(),
+    .groups = "drop"
+  )
+
 sirta_summary <- sirta_joined %>%
   st_drop_geometry() %>%
   filter(!is.na(modzcta)) %>%
@@ -193,10 +214,6 @@ sirta_summary <- sirta_joined %>%
     crashes = n(),
     .groups = "drop"
   )
-```
-
-```{r}
-
 ```
 
 ```{r}
@@ -373,13 +390,13 @@ Income_and_Housing <- income_summary %>%
   arrange(zip_data)
 
 ggplot(Income_and_Housing,
-       aes(x = housing_complaints, y = median_income)) +
+       aes(x = median_income, y = housing_complaints)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
     title = "Relationship Between Housing Complaints and Median Household Income",
-    x = "Housing Complaints",
-    y = "Median Household Income ($)"
+    x = "Median Household Income ($)",
+    y = "Housing Complaints"
   ) +
   theme_minimal()
 cor.test(
@@ -398,14 +415,16 @@ Income_and_Housing_Bronx <- Income_and_Housing %>%
     by = c("zip_data" = "modzcta")
   )
 
-ggplot(Income_and_Housing_Bronx, aes(x = housing_complaints, y = median_income)) +
+ggplot(Income_and_Housing_Bronx, aes(x = median_income, y = housing_complaints)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
     title = "Housing Complaints and Median Household Income in the Bronx",
-    x = "Housing Complaints",
-    y = "Median Household Income ($)"
-  ) +
+    x = "Median Household Income ($)",
+    y = "Housing Complaints"
+  )+ 
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
   theme_minimal()
 cor.test(
   Income_and_Housing_Bronx$housing_complaints,
@@ -413,4 +432,145 @@ cor.test(
   method = "spearman",
   exact = FALSE
 )
+```
+
+```{r}
+
+# relationship between housing complaints and emergency response
+
+Housing_and_EMS <- nyc_map_with_boro %>%
+  st_drop_geometry() %>%
+  transmute(zip_data = clean_zip(modzcta)) %>%
+  distinct() %>%
+  left_join(housing_summary, by = "zip_data") %>%
+  left_join(ems_summary, by = "zip_data") %>%
+  mutate(
+    housing_complaints = replace_na(housing_complaints, 0),
+    ems_incidents = replace_na(ems_incidents, 0)
+  ) %>%
+  arrange(zip_data)
+
+ggplot(Housing_and_EMS,
+       aes(x = housing_complaints, y = ems_incidents)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Housing Complaints and EMS Activity",
+    subtitle = "New York City ZIP Code Areas",
+    x = "Number of Housing Complaints",
+    y = "Number of EMS Incidents"
+  ) +
+  theme_minimal()
+cor.test(
+  Housing_and_EMS$housing_complaints,
+  Housing_and_EMS$ems_incidents,
+  method = "spearman",
+  exact = FALSE
+)
+
+Housing_and_EMS_Bronx <- Housing_and_EMS %>%
+  semi_join(
+    nyc_map_with_boro %>%
+      filter(borough == "Bronx") %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  )
+ggplot(Housing_and_EMS_Bronx,
+       aes(x = housing_complaints, y = ems_incidents)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Housing Complaints and EMS Activity in the Bronx",
+    x = "Number of Housing Complaints",
+    y = "Number of EMS Incidents"
+  ) +
+  theme_minimal()
+cor.test(
+  Housing_and_EMS_Bronx$housing_complaints,
+  Housing_and_EMS_Bronx$ems_incidents,
+  method = "spearman",
+  exact = FALSE
+)
+```
+
+```{r}
+
+Income_and_EMS <- nyc_map_with_boro %>%
+  st_drop_geometry() %>%
+  transmute(
+    zip_data = clean_zip(modzcta),
+    borough
+  ) %>%
+  distinct() %>%
+  left_join(income_summary, by = "zip_data") %>%
+  left_join(ems_summary, by = "zip_data") %>%
+  filter(
+    !is.na(median_income),
+    !is.na(ems_incidents)
+  ) %>%
+  arrange(zip_data)
+
+ggplot(Income_and_EMS,
+       aes(x = median_income, y = ems_incidents)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Relationship Between Household Income and EMS Activity",
+    subtitle = "New York City ZIP Code Areas",
+    x = "Median Household Income",
+    y = "Number of EMS Incidents"
+  ) +
+  theme_minimal()
+cor.test(
+  Income_and_EMS$median_income,
+  Income_and_EMS$ems_incidents,
+  method = "spearman",
+  exact = FALSE
+)
+
+
+Income_and_EMS <- Income_and_EMS %>%
+  mutate(
+    income_group = ntile(median_income, 5),
+    income_group = factor(
+      income_group,
+      levels = 1:5,
+      labels = c(
+        "Lowest Income", "Lower-Middle Income",
+        "Middle Income", "Upper-Middle Income", "Highest Income"
+      )
+    )
+  )
+ggplot(Income_and_EMS,
+       aes(x = income_group, y = ems_incidents)) +
+  geom_boxplot() +
+  labs(
+    title = "EMS Activity Across Household Income Groups",
+    x = "Household Income Group",
+    y = "Number of EMS Incidents"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 25, hjust = 1))
+
+ggplot(Income_and_EMS, aes(x = median_income)) +
+  geom_histogram(
+    bins = 15,
+    fill = "steelblue",
+    color = "white"
+  ) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Distribution of Median Household Income Across NYC ZIP Code Areas",
+    x = "Median Household Income",
+    y = "Number of ZIP Code Areas"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+
+Income_and_EMS <- Income_and_EMS %>%
+  left_join(ems_time_summary, by = "zip_data")
 ```

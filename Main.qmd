@@ -22,8 +22,6 @@ library(tigris)
 
 bronx_tlc_311 <- read_csv("Bronx_311_TLC.csv")
 
-property_value <- read_csv("Property_Valuation_and_Assessment.csv")
-
 housing_complaints <- read_csv("Housing_Mantenance_Complaints.csv")
 
 vehicular_sirta <- read_csv("SIRTA.csv")
@@ -107,119 +105,16 @@ housing_summary <- housing_complaints %>%
 
 ```{r}
 
-# Word lists
-# any of these words means "not a person"
-org_words <- c(
-  # legal-entity suffixes
-  "LLC", "L\\.?L\\.?C", "LL", "LLP", "LP", "L\\.P", "INC", "INCORP\\w*",
-  "CORP\\w*", "COR", "CO", "COMPANY", "LTD", "LIMITED", "PLLC", "P\\.?C",
-  # NYC / government / agencies / boroughs
-  "NYC", "NYS", "NY", "NEW YORK", "CITY", "STATE", "USA", "U\\.?S", "UNITED",
-  "FEDERAL", "GOVERNMENT", "GOVT", "AGENCY", "AUTHORITY", "AUTH", "COMMISSION",
-  "DEPT", "DEPARTMENT", "DEP", "DOT", "DOE", "DCAS", "DSBS", "HPD", "HDC",
-  "MTA", "LIRR", "NYCHA", "TRANSIT", "METRO\\w*", "BOARD", "BOROUGH", "COUNTY",
-  "AFFAIRS", "MANHATTAN", "BROOKLYN", "QUEENS", "BRONX\\w*", "STATEN", "ARMY",
-  # utilities
-  "CON ED\\w*", "CONSOLIDATED", "VERIZON", "TELEPHONE", "ELECTRIC\\w*",
-  "ENERGY", "UTILIT\\w*",
-  # religious / educational / medical / civic
-  "CHUR\\w*", "CATHOLIC", "ARCHDIOCESE", "DIOCESE", "SYNAGOGUE", "TEMPLE",
-  "CONGREGATION", "CONG", "MOSQUE", "MINISTR\\w*", "MISSION\\w*", "BAPTIST",
-  "BUDDHIST", "LUTHERAN", "ISLAMIC", "JEWISH", "PRESBYTERIAN", "EPISCOPAL",
-  "PENTECOSTAL", "CONFEREN\\w*", "SCHOOL", "UNIVERSITY", "COLLEGE", "ACADEMY",
-  "HOSPITAL", "MEDICAL", "CLINIC", "CLUB", "SOCIET\\w*", "FOUNDATION", "FUND",
-  "INSTITUTE", "MUSEUM", "LIBRAR\\w*", "CEMETERY", "LODGE", "HUMAN",
-  # real estate / business / trusts
-  "HOLDING\\w*", "REALTY", "REALITY", "PROPERT\\w*", "ESTATE", "DEVELOP\\w*",
-  "HOUSING", "TENANTS?", "COOPS?", "COOPERATIVE", "CONDO\\w*", "OWNERS?",
-  "APARTMENTS?", "ASSO\\w*", "PARTNER\\w*", "VENTURES?", "EQUIT\\w*", "CAPITAL",
-  "GROUP", "MGMT", "MANAGE\\w*", "INVEST\\w*", "ENTE\\w*", "FAMILY", "TRUST\\w*",
-  "LIVIN\\w*", "REVOC\\w*", "TESTAM\\w*", "PRESERV\\w*", "PLAZA", "TOWERS?",
-  "PARKING", "PARKS", "GARDENS?", "COMMUNITY", "CENTER", "ORGANIZ\\w*", "AGENT",
-  "SERV\\w*", "SYSTEMS?", "BUILDERS?", "BUILDING\\w*", "CONSTRUCT\\w*",
-  "CONTRACT\\w*", "STORES?", "RESIDENCE", "RESIDENTIAL", "HOMES?", "HOUSE",
-  "CUSTOM", "LAND", "MORTGAGE", "FINANCIAL", "SAVINGS", "BANK", "LEASING",
-  # street words, filler, placeholders
-  "STREET", "AVENUE", "AVE", "ROAD", "RD", "BLVD", "BROADWAY", "DRIVE", "OF",
-  "THE", "AND", "FOR", "UNKNOWN", "UNAVAILABLE", "FIRE", "POLICE", "RECREATION",
-  "PUBLIC", "NATIONAL", "INTERNATIONAL", "AMERICAN"
-)
-org_rx <- str_c("\\b(", str_c(org_words, collapse = "|"), ")\\b")
-suffix_words <- c("LLC", "LL", "LLP", "LP", "INC", "IN", "CORP\\w*", "COR", "CO",
-                  "LTD", "PLLC", "PC", "AS", "EXEC\\w*", "EST\\w*", "GUARD\\w*",
-                  "GU", "ET", "AL", "AKA", "FKA")
-suffix_rx <- str_c("\\b(", str_c(suffix_words, collapse = "|"), ")\\b")
-junk_rx <- "[0-9/;()&@:#%+*!?]"                        # digits, slashes, "&", etc.
-name_rx <- "^[A-Z][A-Z'.-]*( [A-Z][A-Z'.-]*)*$"         # letters, apostrophes, hyphens
-
-is_person_name <- function(x) {
-  # "MEEKS, JR., WILLIAM A" -> "MEEKS JR, WILLIAM A"
-  x <- str_replace_all(x, "\\s*,\\s*(JR|SR|II|III|IV)\\.?(?=\\s*,)", " \\1")
-  has_comma <- str_detect(x, ",")
-  last  <- str_squish(str_extract(x, "^[^,]*"))
-  first <- x |>
-    str_extract("(?<=,).*$") |>
-    str_replace_all(",", " ") |>
-    str_squish()
-  comma_form <- has_comma &
-    str_count(last, "\\S+") <= 3 &
-    str_detect(last, name_rx) &
-    str_detect(first, name_rx) &
-    !str_detect(first, suffix_rx)
-  plain_form <- !has_comma &
-    between(str_count(x, "\\S+"), 2, 4) &
-    str_detect(x, name_rx)
-  ok <- !str_detect(x, junk_rx) &
-    !str_detect(x, org_rx) &
-    (comma_form | plain_form)
-  replace_na(ok, FALSE)
-}
-
-```
-
-```{r}
-
-property_value <- property_value %>%
-  mutate(owner_clean  = str_squish(str_to_upper(OWNER)))
-
-owner_lookup <- property_value %>%
-  filter(!is.na(owner_clean)) |>
-  count(owner_clean, name = "n_lots") |>
+income_summary <- ny_acs %>%
   mutate(
-    is_person = is_person_name(owner_clean),
-    repeated_plain = !str_detect(owner_clean, ",") & n_lots > 10,
-    keep = is_person & !repeated_plain
-  )
-
-property_value <- property_value %>%
-  semi_join(filter(owner_lookup, keep), by = "owner_clean") |>
-  select(-owner_clean)
-
-fv <- property_value %>%
-  filter()
-q   <- quantile(log10(fv$FULLVAL), c(0.25, 0.75))
-iqr <- q[2] - q[1]
-lower <- 10^(q[1] - 1.5 * iqr)
-upper <- 10^(q[2] + 1.5 * iqr)
-fv_clean <- fv |> filter(FULLVAL >= lower, FULLVAL <= upper)
-
-
-property_summary <- fv_clean %>%
-  mutate(
-    zip_data = clean_zip(POSTCODE)
+    zip_data = clean_zip(GEOID)
   ) %>%
-  filter(
-    !is.na(zip_data), zip_data!="",
-    
-  ) %>%
-  group_by(zip_data) %>%
-  summarise(
-    average_val = mean(FULLVAL, na.rm=TRUE),
-    median_val = median(FULLVAL, na.rm=TRUE),
-    num_zeroes = sum(FULLVAL == 0, na.rm=TRUE),
-    property_count = n()
+  filter(!is.na(zip_data), zip_data != "") %>%
+  select(
+    zip_data,
+    median_income = estimate,
+    income_moe = moe
   )
-
 ```
 
 ```{r}
@@ -298,6 +193,10 @@ sirta_summary <- sirta_joined %>%
     crashes = n(),
     .groups = "drop"
   )
+```
+
+```{r}
+
 ```
 
 ```{r}
@@ -458,57 +357,60 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
 
 ```{r}
 
-## aiming to merge housing_complaints and property_values
+## aiming to merge housing_complaints and income
 
-Property_and_Housing <- property_summary %>%
-  left_join(housing_summary, by = "zip_data") %>%
-  arrange(zip_data) #%>%
-#  mutate(
-#    complaints_scaled = scales::rescale(housing_complaints, to = c(0, 1)),
-#    val_scaled = scales::rescale(median_val, to = c(0, 1))
-#  )
-
-ggplot(Property_and_Housing, aes(x = housing_complaints, y = median_val)) +
-  geom_point(size = 3, alpha = 0.7) +
-  geom_smooth(method = "lm", se = TRUE) +
-  labs(
-    title = "Relationship Between Housing Complaints and Property Value",
-    x = "Housing Complaints",
-    y = "Average Property Value"
-  ) +
-  theme_minimal()
-cor.test(
-  Property_and_Housing$housing_complaints,
-  Property_and_Housing$median_val,
-  method = "spearman",
-  exact = FALSE
-)
-
-Property_and_Housing_Bronx <- Property_and_Housing %>%
+Income_and_Housing <- income_summary %>%
   semi_join(
-      nyc_map_with_boro %>%
-        filter(borough == "Bronx") %>%
-        st_drop_geometry() %>%
-        distinct(modzcta),
-      by = c("zip_data" = "modzcta"))
+    nyc_map_with_boro %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  ) %>%
+  left_join(housing_summary, by = "zip_data") %>%
+  mutate(
+    housing_complaints = replace_na(housing_complaints, 0)
+  ) %>%
+  arrange(zip_data)
 
-ggplot(Property_and_Housing_Bronx, aes(x = housing_complaints, y = median_val)) +
+ggplot(Income_and_Housing,
+       aes(x = housing_complaints, y = median_income)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
-    title = "Relationship Between Housing Complaints and Property Value",
+    title = "Relationship Between Housing Complaints and Median Household Income",
     x = "Housing Complaints",
-    y = "Average Property Value"
+    y = "Median Household Income ($)"
   ) +
   theme_minimal()
 cor.test(
-  Property_and_Housing$housing_complaints,
-  Property_and_Housing$median_val,
+  Income_and_Housing$housing_complaints,
+  Income_and_Housing$median_income,
   method = "spearman",
   exact = FALSE
 )
 
-# housing complaints come from apartment/residential stuff
-# most of the property values are from private housing usually, so likely not much relation between datasets
+Income_and_Housing_Bronx <- Income_and_Housing %>%
+  semi_join(
+    nyc_map_with_boro %>%
+      filter(borough == "Bronx") %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  )
 
+ggplot(Income_and_Housing_Bronx, aes(x = housing_complaints, y = median_income)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Housing Complaints and Median Household Income in the Bronx",
+    x = "Housing Complaints",
+    y = "Median Household Income ($)"
+  ) +
+  theme_minimal()
+cor.test(
+  Income_and_Housing_Bronx$housing_complaints,
+  Income_and_Housing_Bronx$median_income,
+  method = "spearman",
+  exact = FALSE
+)
 ```

@@ -240,7 +240,7 @@ borough_borders <- nyc_map_with_boro %>%
 
 ggplot(map_data) +
   geom_sf(aes(fill = ems_incidents), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(option = "plasma", name = "Crashes") +
+  scale_fill_viridis_c(option = "plasma", name = "ems incidents") +
   geom_sf(
     data = borough_borders,
     fill = NA,
@@ -282,35 +282,31 @@ ggplot(map_data) +
 
 EMS_and_SIRTA <- sirta_summary %>%
   full_join(ems_summary, by = "zip_data") %>%
-  arrange(zip_data) %>% 
-  mutate(
-    crashes_scaled = scales::rescale(crashes, to = c(0, 1)),
-    ems_scaled = scales::rescale(ems_incidents, to = c(0, 1))
-  )
+  arrange(zip_data)
 
 #glimpse(EMS_and_SIRTA)
 EMS_and_SIRTA_clean <- EMS_and_SIRTA %>%
   filter(
-    !is.na(crashes_scaled),
-    !is.na(ems_scaled),
-    is.finite(crashes_scaled),
-    is.finite(ems_scaled)
+    !is.na(crashes),
+    !is.na(ems_incidents),
+    is.finite(crashes),
+    is.finite(ems_incidents)
   )
 
 # visualize with scatterplot
 
-ggplot(EMS_and_SIRTA_clean, aes(x = crashes_scaled, y = ems_scaled)) +
+ggplot(EMS_and_SIRTA_clean, aes(x = crashes, y = ems_incidents)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
-    title = "Scaled Relationship Between Crashes and EMS Activity",
-    x = "Scaled Crash Counts",
-    y = "Scaled EMS Incident Counts"
+    title = "Relationship Between Crashes and EMS Activity",
+    x = "Crash Counts",
+    y = "EMS Incident Counts"
   ) +
   theme_minimal()
 cor.test(
-  EMS_and_SIRTA_clean$crashes_scaled,
-  EMS_and_SIRTA_clean$ems_scaled,
+  EMS_and_SIRTA_clean$crashes,
+  EMS_and_SIRTA_clean$ems_incidents,
   method = "spearman",
   exact = FALSE
 )
@@ -324,19 +320,19 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
         distinct(modzcta),
       by = c("zip_data" = "modzcta"))
   
-  p <- ggplot(EMS_and_SIRTA_boro, aes(x = crashes_scaled, y = ems_scaled)) +
+  p <- ggplot(EMS_and_SIRTA_boro, aes(x = crashes, y = ems_incidents)) +
     geom_point(size = 3, alpha = 0.7) +
     geom_smooth(method = "lm", se = TRUE) +
     labs(
-      title = paste("Scaled Relationship Between Crashes and EMS Activity\nin", b),
-      x = "Scaled Crash Counts",
-      y = "Scaled EMS Incident Counts"
+      title = paste("Relationship Between Crashes and EMS Activity\nin", b),
+      x = "Crash Counts",
+      y = "EMS Incident Counts"
     ) +
     theme_minimal()
   suppressMessages(print(p))
   p_c <- cor.test(
-    EMS_and_SIRTA_boro$crashes_scaled,
-    EMS_and_SIRTA_boro$ems_scaled,
+    EMS_and_SIRTA_boro$crashes,
+    EMS_and_SIRTA_boro$ems_incidents,
     method = "spearman",
     exact = FALSE
   )
@@ -345,7 +341,7 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
   EMS_and_SIRTA_map <- nyc_map_with_boro %>%
     left_join(EMS_and_SIRTA_boro, by = c("modzcta" = "zip_data"))
   pa <- ggplot(EMS_and_SIRTA_map %>% filter(borough == b)) +
-    geom_sf(aes(fill = crashes_scaled), color = "white", linewidth = 0.3) +
+    geom_sf(aes(fill = crashes), color = "white", linewidth = 0.3) +
     scale_fill_distiller(
       palette = "Blues",
       direction = 1,
@@ -359,7 +355,7 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
   suppressMessages(print(pa))
 
   pb <- ggplot(EMS_and_SIRTA_map %>% filter(borough == b)) +
-    geom_sf(aes(fill = ems_scaled), color = "white", linewidth = 0.3) +
+    geom_sf(aes(fill = ems_incidents), color = "white", linewidth = 0.3) +
     scale_fill_distiller(
       palette = "Blues",
       direction = 1,
@@ -513,8 +509,7 @@ Income_and_EMS <- nyc_map_with_boro %>%
   ) %>%
   arrange(zip_data)
 
-ggplot(Income_and_EMS,
-       aes(x = median_income, y = ems_incidents)) +
+ggplot(Income_and_EMS, aes(x = median_income, y = ems_incidents)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   scale_x_continuous(labels = scales::dollar) +
@@ -860,4 +855,126 @@ combined_indicators <- combined_indicators %>%
     bus_lane_length = replace_na(bus_lane_length, 0),
     bus_lane_per_1000 = bus_lane_length / population * 1000,
   )
+```
+
+```{r}
+
+ggplot(combined_indicators, aes(x = bus_lane_length, y = crashes)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Bus Lane Length and Crash Counts",
+    x = "Bus Lane length",
+    y = "Crash Counts"
+  ) +
+  theme_minimal()
+cor.test(
+  combined_indicators$bus_lane_length,
+  combined_indicators$crashes,
+  method = "spearman",
+  exact = FALSE
+)
+
+combined_indicators_bronx <- combined_indicators %>%
+  semi_join(
+    nyc_map_with_boro %>%
+      filter(borough == "Bronx") %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  )
+
+ggplot(combined_indicators_bronx, aes(x = bus_lane_length, y = crashes)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "bus lane length and crash count in the Bronx",
+    x = "bus lane length (ft)",
+    y = "crash count"
+  )+ 
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+cor.test(
+  combined_indicators_bronx$bus_lane_length,
+  combined_indicators_bronx$crashes,
+  method = "spearman",
+  exact = FALSE
+)
+```
+
+```{r}
+
+map_data <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_indicators, by = "zip_data")
+
+ggplot(map_data) +
+  geom_sf(aes(fill = ems_incidents), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "ems incidents") +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  labs(
+    title = "EMS Incidents by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+
+ggplot(map_data) +
+  geom_sf(aes(fill = bus_lane_length), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "bus lane length") +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  labs(
+    title = "bus lane length by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+```
+
+```{r}
+
+ggplot(combined_indicators, aes(x = bus_lane_per_1000, y = median_income)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Bus Lane Density and Median Income",
+    x = "Bus Lane per 1000",
+    y = "median income"
+  ) +
+  theme_minimal()
+cor.test(
+  combined_indicators$bus_lane_per_1000,
+  combined_indicators$median_income,
+  method = "spearman",
+  exact = FALSE
+)
+
+ggplot(combined_indicators_bronx, aes(x = bus_lane_per_1000, y = median_income)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Bus Lane Density and Median Income",
+    x = "Bus Lane per 1000",
+    y = "median income"
+  )+ 
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+cor.test(
+  combined_indicators_bronx$bus_lane_per_1000,
+  combined_indicators_bronx$median_income,
+  method = "spearman",
+  exact = FALSE
+)
 ```

@@ -2,7 +2,7 @@
 title: Stat5702
 format: pdf
 execute:
-  echo: false
+  echo: true
   warning: false
   message: false
   fig-width: 9
@@ -29,6 +29,8 @@ vehicular_sirta <- read_csv("SIRTA.csv")
 ems_response <- read_csv("Emergency_Response_Incidents.csv")
 
 nyc_map <- read_sf("Zip_Code_Map/map.shp")
+
+bus_lanes <- read_csv("Bus_Lanes - Local Streets.csv")
 ```
 
 ```{r}
@@ -573,4 +575,289 @@ ggplot(Income_and_EMS, aes(x = median_income)) +
 
 Income_and_EMS <- Income_and_EMS %>%
   left_join(ems_time_summary, by = "zip_data")
+
+ggplot(Income_and_EMS,
+       aes(x = median_income, y = median_response_time)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  scale_x_continuous(labels = scales::dollar) +
+  labs(
+    title = "Household Income vs. EMS Report Closure Time",
+    subtitle = "NYC ZIP Code Areas",
+    x = "Median Household Income",
+    y = "Median Closure Time (Days)"
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+
+# population_summary <- get_acs(
+#   geography = "zcta",
+#   variables = "B01003_001",
+#   year = 2020,
+#   survey = "acs5",
+#   geometry = FALSE
+# ) %>%
+#   mutate(
+#     zip_data = clean_zip(GEOID)
+#   ) %>%
+#   select(
+#     zip_data,
+#     population = estimate
+#   )
+# 
+# population_summary <- population_summary %>%
+#   filter(zip_data %in% nyc_map_with_boro$modzcta)
+
+# saveRDS(population_summary, "pop_ny_2020.rds")
+
+population_summary <- readRDS("pop_ny_2020.rds")
+```
+
+```{r}
+
+combined_indicators <- nyc_map_with_boro %>%
+  st_drop_geometry() %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  select(zip_data, borough) %>%
+  distinct() %>%
+  left_join(housing_summary, by = "zip_data") %>%
+  left_join(tlc_summary, by = "zip_data") %>%
+  left_join(sirta_summary, by = "zip_data") %>%
+  left_join(ems_summary, by = "zip_data") %>%
+  left_join(ems_time_summary, by = "zip_data") %>%
+  left_join(income_summary, by = "zip_data") %>%
+  left_join(population_summary, by = "zip_data")
+
+combined_indicators <- combined_indicators %>%
+  mutate(
+    housing_rate = housing_complaints / population * 1000,
+    tlc_rate = tlc_complaints / population * 1000,
+    sirta_rate = crashes / population * 1000,
+    ems_rate = ems_incidents / population * 1000
+  )
+
+indicator_map <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_indicators, by = c("zip_data", "borough"))
+
+
+ggplot(indicator_map) +
+  geom_sf(
+    aes(fill = housing_rate),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_distiller(
+    palette = "Blues",
+    direction = 1,
+    name = "Complaints per 1,000"
+  ) +
+  labs(
+    title = "Housing Complaints Across NYC",
+    subtitle = "Population-adjusted rates by ZIP code"
+  ) +
+  theme_minimal()
+ggplot(indicator_map) +
+  geom_sf(
+    aes(fill = tlc_rate),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_distiller(
+    palette = "Blues",
+    direction = 1,
+    name = "Complaints per 1,000"
+  ) +
+  labs(
+    title = "TLC Complaints Across NYC",
+    subtitle = "Population-adjusted rates by ZIP code"
+  ) +
+  theme_minimal()
+ggplot(indicator_map) +
+  geom_sf(
+    aes(fill = sirta_rate),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_distiller(
+    palette = "Blues",
+    direction = 1,
+    name = "Collisions per 1,000"
+  ) +
+  labs(
+    title = "Vehicular Collisions Across NYC",
+    subtitle = "Population-adjusted rates by ZIP code"
+  ) +
+  theme_minimal()
+ggplot(indicator_map) +
+  geom_sf(
+    aes(fill = ems_rate),
+    color = "white",
+    linewidth = 0.2
+  ) +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  scale_fill_distiller(
+    palette = "Blues",
+    direction = 1,
+    name = "Incidents per 1,000"
+  ) +
+  labs(
+    title = "EMS Incidents Across NYC",
+    subtitle = "Population-adjusted rates by ZIP code"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+
+bus_lane_summary <- bus_lanes %>%
+  mutate(
+    Shape_Leng = as.numeric(Shape_Leng),
+    Boro = str_split(Boro, ",\\s*")
+  ) %>%
+  unnest(Boro) %>%
+  mutate(
+    borough = recode(
+      Boro,
+      "BX" = "Bronx",
+      "BK" = "Brooklyn",
+      "SI" = "Staten Island",
+      "MAN" = "Manhattan",
+      "MN" = "Manhattan",
+      "QNS" = "Queens"
+    )
+  ) %>%
+  group_by(borough) %>%
+  summarise(
+    segments = n(),
+    total_length = sum(Shape_Leng, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+ggplot(bus_lane_summary,
+       aes(x = borough, y = segments)) +
+  geom_col(fill = "steelblue") +
+  labs(
+    title = "Bus Lane Segment Frequency by Borough",
+    x = "Borough",
+    y = "Number of Segments"
+  ) +
+  theme_minimal()
+
+ggplot(bus_lane_summary,
+       aes(x = borough, y = total_length)) +
+  geom_col(fill = "steelblue") +
+  scale_y_continuous() +
+  labs(
+    title = "Total Bus Lane Length by Borough",
+    x = "Borough",
+    y = "Total Length"
+  ) +
+  theme_minimal()
+```
+
+```{r}
+
+lion_zips <- read_sf(
+  dsn = "lion/lion.gdb",
+  query = "SELECT SegmentID, LZip, RZip, TrafDir FROM lion",
+  quiet = TRUE
+) %>%
+  st_drop_geometry() %>%
+  mutate(
+    SegmentID = str_pad(
+      as.character(SegmentID),
+      7,
+      pad = "0"
+    ),
+    LZip = na_if(trimws(as.character(LZip)), ""),
+    RZip = na_if(trimws(as.character(RZip)), ""),
+    TrafDir = as.character(TrafDir)
+  ) %>%
+  group_by(SegmentID) %>%
+  summarise(
+    LZip = first(na.omit(LZip), default = NA_character_),
+    RZip = first(na.omit(RZip), default = NA_character_),
+    lion_TrafDir = first(
+      na.omit(TrafDir),
+      default = NA_character_
+    ),
+    .groups = "drop"
+  )
+
+bus_lanes_joined <- bus_lanes %>%
+  mutate(
+    SegmentID = str_pad(
+      as.character(SegmentID),
+      7,
+      pad = "0"
+    ),
+    Shape_Leng = as.numeric(Shape_Leng)
+  ) %>%
+  left_join(lion_zips, by = "SegmentID")
+
+bus_lane_zip <- bus_lanes_joined %>%
+  select(SegmentID, Shape_Leng, LZip, RZip) %>%
+  pivot_longer(
+    cols = c(LZip, RZip),
+    names_to = "side",
+    values_to = "zip_code"
+  ) %>%
+  filter(!is.na(zip_code)) %>%
+  group_by(SegmentID) %>%
+  mutate(
+    number_of_zips = n_distinct(zip_code)
+  ) %>%
+  distinct(SegmentID, zip_code, .keep_all = TRUE) %>%
+  mutate(
+    allocated_length = Shape_Leng / number_of_zips,
+    allocated_segments = 1 / number_of_zips
+  ) %>%
+  ungroup()
+
+bus_lane_zip_summary <- bus_lane_zip %>%
+  group_by(zip_code) %>%
+  summarise(
+    bus_lane_segments = sum(allocated_segments, na.rm = TRUE),
+    bus_lane_length = sum(allocated_length, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rename(zip_data = zip_code)
+```
+
+```{r}
+
+combined_indicators <- combined_indicators %>%
+  left_join(bus_lane_zip_summary, by = "zip_data") %>%
+  mutate(
+    bus_lane_segments = replace_na(bus_lane_segments, 0),
+    bus_lane_length = replace_na(bus_lane_length, 0),
+    bus_lane_per_1000 = bus_lane_length / population * 1000,
+  )
 ```

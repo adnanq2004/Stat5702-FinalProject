@@ -1,0 +1,289 @@
+---
+title: Stat5702
+format: pdf
+execute:
+  echo: true
+  warning: false
+  message: false
+  fig-width: 9
+  fig-height: 5
+---
+
+```{r}
+
+library(sf)
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+
+```
+
+```{r}
+
+clean_zip <- function(x) {
+  x <- as.character(x)
+  x <- stringr::str_extract(x, "\\d{5}")
+  x <- stringr::str_pad(x, width = 5, side = "left", pad = "0")
+  x
+}
+```
+
+```{r}
+
+housing_complaints <- read_csv("Housing_Mantenance_Complaints.csv")
+vehicular_sirta <- read_csv("SIRTA.csv")
+ems_response <- read_csv("Emergency_Response_Incidents.csv")
+nyc_map <- read_sf("Zip_Code_Map/map.shp")
+bus_lanes <- read_csv("Bus_Lanes - Local Streets.csv")
+
+```
+
+```{r}
+
+# ny_acs_all <- get_acs(
+#   geography = "zcta",
+#   variables = "B19013_001",
+#   year = 2020,
+#   survey = "acs5",
+#   geometry = FALSE
+# )
+# 
+# ny_state <- states(cb = TRUE, year = 2020) %>%
+#   filter(STUSPS == "NY")
+# ny_zctas <- zctas(
+#   cb = TRUE,
+#   year = 2020,
+#   filter_by = ny_state
+# )
+# ny_zcta_codes <- ny_zctas %>%
+#   st_drop_geometry() %>%
+#   pull(GEOID20)
+# 
+# ny_acs <- ny_acs_all %>%
+#   filter(GEOID %in% ny_zcta_codes)
+# 
+# saveRDS(ny_acs, "mhi_ny_2020.rds")
+
+ny_acs <- readRDS("mhi_ny_2020.rds")
+
+```
+
+``` {r}
+
+ems_response_sf <- st_as_sf(
+  ems_response %>%
+    filter(!is.na(Longitude), !is.na(Latitude)) %>%
+    mutate(
+      cr_date = as.Date(`Creation Date`, format = "%Y %b %d %I:%M:%S %p"),
+      cl_date = as.Date(`Closed Date`, format = "%Y %b %d %I:%M:%S %p"),
+      time_taken = as.numeric(cl_date - cr_date),
+      report_status = if_else(is.na(cl_date),"Not Closed","Closed")
+    ),
+  coords=c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+vehicular_sirta_sf <- st_as_sf(
+  vehicular_sirta %>%
+    filter(!is.na(Longitude), !is.na(Latitude)),
+  coords=c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+nyc_map_with_boro <- nyc_map %>%
+  mutate(
+    zip_prefix = substr(as.character(modzcta), 1, 3),
+    borough = case_when(
+      zip_prefix %in% c("100", "101", "102") ~ "Manhattan",
+      zip_prefix == "103" ~ "Staten Island",
+      zip_prefix == "104" ~ "Bronx",
+      zip_prefix == "112" ~ "Brooklyn",
+      zip_prefix %in% c("111", "113", "114", "116") ~ "Queens",
+      modzcta %in% c("11001", "11004", "11005", "11040") ~ "Queens",
+      # fixed exceptions
+      modzcta == "10463" ~ "Manhattan",
+      modzcta == "11385" ~ "Brooklyn",
+      modzcta == "11208" ~ "Manhattan",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(borough != "Other")
+
+ems_joined <- st_join(
+  st_transform(ems_response_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+sirta_joined <- st_join(
+  st_transform(vehicular_sirta_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+```
+
+``` {r}
+
+lion_zips <- read_sf(
+  dsn = "lion/lion.gdb",
+  query = "SELECT SegmentID, LZip, RZip, TrafDir FROM lion",
+  quiet = TRUE
+) %>%
+  st_drop_geometry() %>%
+  mutate(
+    SegmentID = str_pad(
+      as.character(SegmentID),
+      7,
+      pad = "0"
+    ),
+    LZip = na_if(trimws(as.character(LZip)), ""),
+    RZip = na_if(trimws(as.character(RZip)), ""),
+    TrafDir = as.character(TrafDir)
+  ) %>%
+  group_by(SegmentID) %>%
+  summarise(
+    LZip = first(na.omit(LZip), default = NA_character_),
+    RZip = first(na.omit(RZip), default = NA_character_),
+    lion_TrafDir = first(
+      na.omit(TrafDir),
+      default = NA_character_
+    ),
+    .groups = "drop"
+  )
+
+bus_lane_zip <- bus_lanes %>%
+  mutate(
+    SegmentID = str_pad(
+      as.character(SegmentID),
+      7,
+      pad = "0"
+    ),
+    Shape_Leng = as.numeric(Shape_Leng)
+  ) %>%
+  left_join(lion_zips, by = "SegmentID") %>%
+  select(SegmentID, Shape_Leng, LZip, RZip) %>%
+  pivot_longer(
+    cols = c(LZip, RZip),
+    names_to = "side",
+    values_to = "zip_code"
+  ) %>%
+  filter(!is.na(zip_code)) %>%
+  group_by(SegmentID) %>%
+  mutate(
+    number_of_zips = n_distinct(zip_code)
+  ) %>%
+  distinct(SegmentID, zip_code, .keep_all = TRUE) %>%
+  mutate(
+    allocated_length = Shape_Leng / number_of_zips,
+    allocated_segments = 1 / number_of_zips
+  ) %>%
+  ungroup()
+
+```
+
+``` {r}
+
+housing_summary <- housing_complaints %>%
+  mutate(
+    r_date = as.Date(`Received Date`, format = "%m/%d/%Y"),
+    zip_data = clean_zip(`Post Code`)
+  ) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(
+    housing_complaints = n()
+  )
+
+income_summary <- ny_acs %>%
+  mutate(
+    zip_data = clean_zip(GEOID)
+  ) %>%
+  filter(!is.na(zip_data), zip_data != "") %>%
+  select(
+    zip_data,
+    median_income = estimate,
+    income_moe = moe
+  )
+
+ems_summary <- ems_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    ems_incidents = n(),
+    median_response_time = median(time_taken, na.rm = TRUE),
+    mean_response_time = mean(time_taken, na.rm = TRUE),
+    closed_reports = sum(!is.na(time_taken)),
+    open_reports = sum(is.na(time_taken)),
+    total_reports = n(),
+    .groups = "drop"
+  )
+
+sirta_summary <- sirta_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    crashes = n(),
+    .groups = "drop"
+  )
+
+bus_lane_zip_summary <- bus_lane_zip %>%
+  group_by(zip_code) %>%
+  summarise(
+    bus_lane_segments = sum(allocated_segments, na.rm = TRUE),
+    bus_lane_length = sum(allocated_length, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rename(zip_data = zip_code)
+
+```
+
+```{r}
+
+combined_data <- housing_summary %>%
+  full_join(income_summary, by = "zip_data") %>%
+  full_join(sirta_summary, by = "zip_data") %>%
+  full_join(ems_summary, by = "zip_data") %>%
+  full_join(bus_lane_zip_summary, by = "zip_data") %>%
+  arrange(zip_data)
+
+map_data <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_data, by = "zip_data")
+
+borough_borders <- nyc_map_with_boro %>%
+  group_by(borough) %>%
+  summarise(.groups = "drop")
+
+```
+
+```{r}
+
+
+
+```
+
+```{r}
+
+
+
+```
+
+```{r}
+
+
+
+```
+
+```{r}
+
+
+
+```
+

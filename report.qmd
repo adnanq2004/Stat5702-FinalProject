@@ -1,0 +1,633 @@
+---
+title: "Report: Neighborhood Conditions, Public-Service Demand, and Transportation Safety Across NYC ZIP Codes"
+author: "[Your name]"
+format:
+  pdf:
+    number-sections: true
+    geometry: margin=1in
+    fig-pos: "H"
+execute:
+  echo: false
+  warning: false
+  message: false
+  fig-width: 6.5
+  fig-height: 3
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(sf)
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(scales)
+library(knitr)
+
+clean_zip <- function(x) {
+  x <- as.character(x)
+  x <- stringr::str_extract(x, "\\d{5}")
+  x <- stringr::str_pad(x, width = 5, side = "left", pad = "0")
+  x
+}
+
+housing_complaints <- read_csv("Housing_Mantenance_Complaints.csv")
+vehicular_sirta    <- read_csv("SIRTA.csv")
+ems_response       <- read_csv("Emergency_Response_Incidents.csv")
+nyc_map            <- read_sf("Zip_Code_Map/map.shp")
+bus_lanes          <- read_csv("Bus_Lanes - Local Streets.csv")
+```
+
+```{r}
+#| label: census-data
+#| include: false
+
+# The ACS data were downloaded once and cached (code kept for reproducibility):
+#
+# ny_acs_all <- get_acs(geography = "zcta", variables = "B19013_001",
+#                       year = 2020, survey = "acs5", geometry = FALSE)
+# ny_state <- states(cb = TRUE, year = 2020) %>% filter(STUSPS == "NY")
+# ny_zctas <- zctas(cb = TRUE, year = 2020, filter_by = ny_state)
+# ny_zcta_codes <- ny_zctas %>% st_drop_geometry() %>% pull(GEOID20)
+# ny_acs <- ny_acs_all %>% filter(GEOID %in% ny_zcta_codes)
+# saveRDS(ny_acs, "mhi_ny_2020.rds")
+#
+# population_summary <- get_acs(geography = "zcta", variables = "B01003_001",
+#                               year = 2020, survey = "acs5", geometry = FALSE) %>%
+#   mutate(zip_data = clean_zip(GEOID)) %>%
+#   select(zip_data, population = estimate) %>%
+#   filter(zip_data %in% nyc_map_with_boro$modzcta)
+# saveRDS(population_summary, "pop_ny_2020.rds")
+
+ny_acs             <- readRDS("mhi_ny_2020.rds")
+population_summary <- readRDS("pop_ny_2020.rds")
+```
+
+```{r}
+#| label: spatial-prep
+#| include: false
+
+ems_response_sf <- st_as_sf(
+  ems_response %>%
+    filter(!is.na(Longitude), !is.na(Latitude)) %>%
+    mutate(
+      cr_date = as.Date(`Creation Date`, format = "%Y %b %d %I:%M:%S %p"),
+      cl_date = as.Date(`Closed Date`, format = "%Y %b %d %I:%M:%S %p"),
+      time_taken = as.numeric(cl_date - cr_date),
+      report_status = if_else(is.na(cl_date), "Not Closed", "Closed")
+    ),
+  coords = c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+vehicular_sirta_sf <- st_as_sf(
+  vehicular_sirta %>% filter(!is.na(Longitude), !is.na(Latitude)),
+  coords = c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Borough from the first three digits of the ZIP code.
+nyc_map_with_boro <- nyc_map %>%
+  mutate(
+    zip_prefix = substr(as.character(modzcta), 1, 3),
+    borough = case_when(
+      zip_prefix %in% c("100", "101", "102") ~ "Manhattan",
+      zip_prefix == "103" ~ "Staten Island",
+      zip_prefix == "104" ~ "Bronx",
+      zip_prefix == "112" ~ "Brooklyn",
+      zip_prefix %in% c("111", "113", "114", "116") ~ "Queens",
+      modzcta %in% c("11001", "11004", "11005", "11040") ~ "Queens",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(borough != "Other")
+
+ems_joined <- st_join(
+  st_transform(ems_response_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+sirta_joined <- st_join(
+  st_transform(vehicular_sirta_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+```
+
+```{r}
+#| label: bus-lane-prep
+#| include: false
+
+lion_zips <- read_sf(
+  dsn = "lion/lion.gdb",
+  query = "SELECT SegmentID, LZip, RZip, TrafDir FROM lion",
+  quiet = TRUE
+) %>%
+  st_drop_geometry() %>%
+  mutate(
+    SegmentID = str_pad(as.character(SegmentID), 7, pad = "0"),
+    LZip = na_if(trimws(as.character(LZip)), ""),
+    RZip = na_if(trimws(as.character(RZip)), ""),
+    TrafDir = as.character(TrafDir)
+  ) %>%
+  group_by(SegmentID) %>%
+  summarise(
+    LZip = first(na.omit(LZip), default = NA_character_),
+    RZip = first(na.omit(RZip), default = NA_character_),
+    lion_TrafDir = first(na.omit(TrafDir), default = NA_character_),
+    .groups = "drop"
+  )
+
+# A segment on a ZIP boundary is split evenly between the two ZIP codes.
+bus_lane_zip <- bus_lanes %>%
+  mutate(
+    SegmentID = str_pad(as.character(SegmentID), 7, pad = "0"),
+    Shape_Leng = as.numeric(Shape_Leng)
+  ) %>%
+  left_join(lion_zips, by = "SegmentID") %>%
+  select(SegmentID, Shape_Leng, LZip, RZip) %>%
+  pivot_longer(cols = c(LZip, RZip), names_to = "side", values_to = "zip_code") %>%
+  filter(!is.na(zip_code)) %>%
+  group_by(SegmentID) %>%
+  mutate(number_of_zips = n_distinct(zip_code)) %>%
+  distinct(SegmentID, zip_code, .keep_all = TRUE) %>%
+  mutate(
+    allocated_length = Shape_Leng / number_of_zips,
+    allocated_segments = 1 / number_of_zips
+  ) %>%
+  ungroup()
+```
+
+```{r}
+#| label: zip-summaries
+#| include: false
+
+housing_summary <- housing_complaints %>%
+  mutate(
+    r_date = as.Date(`Received Date`, format = "%m/%d/%Y"),
+    zip_data = clean_zip(`Post Code`)
+  ) %>%
+  filter(!is.na(zip_data), zip_data != "") %>%
+  group_by(zip_data) %>%
+  summarise(housing_complaints = n())
+
+income_summary <- ny_acs %>%
+  mutate(zip_data = clean_zip(GEOID)) %>%
+  filter(!is.na(zip_data), zip_data != "") %>%
+  select(zip_data, median_income = estimate, income_moe = moe)
+
+ems_summary <- ems_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(
+    ems_incidents = n(),
+    median_response_time = median(time_taken, na.rm = TRUE),
+    mean_response_time = mean(time_taken, na.rm = TRUE),
+    closed_reports = sum(!is.na(time_taken)),
+    open_reports = sum(is.na(time_taken)),
+    total_reports = n(),
+    .groups = "drop"
+  )
+
+sirta_summary <- sirta_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(crashes = n(), .groups = "drop")
+
+bus_lane_zip_summary <- bus_lane_zip %>%
+  group_by(zip_code) %>%
+  summarise(
+    bus_lane_segments = sum(allocated_segments, na.rm = TRUE),
+    bus_lane_length = sum(allocated_length, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  rename(zip_data = zip_code)
+```
+
+```{r}
+#| label: combine
+#| include: false
+
+combined_data <- nyc_map_with_boro %>%
+  st_drop_geometry() %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  select(zip_data, borough) %>%
+  distinct() %>%
+  full_join(housing_summary, by = "zip_data") %>%
+  full_join(income_summary, by = "zip_data") %>%
+  full_join(sirta_summary, by = "zip_data") %>%
+  full_join(ems_summary, by = "zip_data") %>%
+  full_join(bus_lane_zip_summary, by = "zip_data") %>%
+  full_join(population_summary, by = "zip_data") %>%
+  arrange(zip_data) %>%
+  mutate(
+    complaint_rate = housing_complaints / population * 1000,
+    crash_rate = crashes / population * 1000,
+    ems_rate = ems_incidents / population * 1000,
+    bus_lane_segments = replace_na(bus_lane_segments, 0),
+    bus_lane_length = replace_na(bus_lane_length, 0),
+    bus_lane_rate = bus_lane_length / population * 1000
+  )
+
+map_data <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_data %>% select(-borough), by = "zip_data")
+
+borough_borders <- nyc_map_with_boro %>%
+  group_by(borough) %>%
+  summarise(.groups = "drop")
+```
+
+```{r}
+#| label: helpers
+#| include: false
+
+lab_num <- label_comma(drop0trailing = TRUE)
+
+# Choropleth map; the color scale is capped at a percentile so that a few
+# extreme ZIP codes do not wash out the rest of the map.
+rate_map <- function(col, legend_name, labels = waiver(), cap = 0.98) {
+  upper <- quantile(map_data[[col]], cap, na.rm = TRUE)
+  ggplot(map_data) +
+    geom_sf(aes(fill = .data[[col]]), color = "white", linewidth = 0.1) +
+    geom_sf(data = borough_borders, fill = NA, color = "black", linewidth = 0.4) +
+    scale_fill_viridis_c(
+      option = "plasma", name = legend_name, labels = labels,
+      limits = c(NA, upper), oob = squish
+    ) +
+    theme_void() +
+    theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"))
+}
+
+# Scatterplots: one citywide plot (Bronx highlighted) and one panel per borough.
+relationship_plots <- function(x, y, xlab, ylab, xscale, yscale) {
+  d <- combined_data %>%
+    filter(!is.na(borough), !is.na(.data[[x]]), !is.na(.data[[y]])) %>%
+    mutate(area = if_else(borough == "Bronx", "Bronx", "Other boroughs"))
+
+  base <- ggplot(d, aes(x = .data[[x]], y = .data[[y]])) +
+    xscale + yscale +
+    labs(x = xlab, y = ylab) +
+    theme_minimal()
+
+  list(
+    nyc = base +
+      geom_point(aes(color = area), size = 2.2, alpha = 0.75) +
+      geom_smooth(method = "lm", se = FALSE, color = "grey25", linewidth = 0.7) +
+      scale_color_manual(
+        values = c("Bronx" = "#D55E00", "Other boroughs" = "grey60"),
+        name = NULL
+      ) +
+      theme(legend.position = "bottom"),
+    boro = base +
+      geom_point(size = 1.8, alpha = 0.75) +
+      geom_smooth(method = "lm", se = FALSE, color = "#0072B2", linewidth = 0.7) +
+      facet_wrap(~ borough, scales = "free")
+  )
+}
+
+# Spearman correlations for every relationship, citywide and by borough.
+rel_pairs <- tribble(
+  ~key,         ~label,                  ~x,               ~y,
+  "hc_ems",     "Complaints vs. EMS",    "complaint_rate", "ems_rate",
+  "crash_ems",  "Crashes vs. EMS",       "crash_rate",     "ems_rate",
+  "inc_hc",     "Income vs. complaints", "median_income",  "complaint_rate",
+  "bus_crash",  "Bus lanes vs. crashes", "bus_lane_rate",  "crash_rate",
+  "bus_inc",    "Bus lanes vs. income",  "bus_lane_rate",  "median_income"
+)
+geo_groups <- c("NYC", "Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
+
+cor_results <- expand_grid(rel_pairs, group = geo_groups) %>%
+  mutate(res = pmap(list(x, y, group), \(x, y, g) {
+    d  <- combined_data %>% filter(!is.na(borough), g == "NYC" | borough == g)
+    ok <- complete.cases(d[[x]], d[[y]])
+    ct <- cor.test(d[[x]][ok], d[[y]][ok], method = "spearman", exact = FALSE)
+    tibble(rho = unname(ct$estimate), p = ct$p.value, n = sum(ok))
+  })) %>%
+  unnest(res)
+
+# Helpers so the text below always quotes the computed values.
+rho   <- function(k, g) sprintf("%.2f", cor_results$rho[cor_results$key == k & cor_results$group == g])
+n_zip <- function(k, g) cor_results$n[cor_results$key == k & cor_results$group == g]
+
+bronx <- combined_data %>% filter(borough == "Bronx")
+
+bus_summary <- combined_data %>%
+  filter(!is.na(borough)) %>%
+  group_by(borough) %>%
+  summarise(
+    zips = n(),
+    zips_with_lanes = sum(bus_lane_length > 0),
+    segments = round(sum(bus_lane_segments)),
+    total_length = round(sum(bus_lane_length)),
+    per_1000 = round(sum(bus_lane_length) / sum(population, na.rm = TRUE) * 1000),
+    .groups = "drop"
+  )
+```
+
+# Introduction: Understanding neighborhood disparities
+
+New York City neighborhoods differ sharply in household income, housing conditions, traffic safety, and the demand they place on public services. These differences are usually studied one at a time. Looking at several indicators together can show where problems overlap and which areas may warrant a closer look from city agencies, without claiming that one condition causes another.
+
+This report asks how housing conditions, transportation safety, emergency-service activity, and socioeconomic conditions vary across NYC ZIP-code areas, and whether the relationships among them are especially pronounced in the Bronx. It is organized around four questions:
+
+1. **Neighborhood conditions:** are housing complaints associated with household income?
+2. **Public-service demand and transportation safety:** do areas with more reported housing problems or vehicular crashes also have more emergency-response activity?
+3. **Geographic inequality:** are these relationships consistent across NYC, or do they differ in the Bronx?
+4. **Transportation infrastructure:** how is bus-lane infrastructure distributed across areas with different socioeconomic and transportation characteristics?
+
+## Data and approach
+
+The unit of analysis is the ZIP-code area (the modified ZCTAs used in NYC health reporting). @tbl-data summarizes the data.
+
+- **Housing maintenance complaints:** [source and date range].
+- **Vehicular crashes:** [define the SIRTA dataset and give the date range].
+- **Emergency response incidents:** [confirm exactly what this dataset records; see the Discussion].
+- **Median household income and population:** American Community Survey 5-year estimates, 2020 (tables B19013 and B01003).
+- **Bus lanes:** NYC DOT local-street bus-lane segments, assigned to ZIP codes through the LION street file. A segment on a ZIP boundary is split evenly between the two ZIP codes.
+
+Complaint, crash, incident, and bus-lane totals are converted to rates per 1,000 residents, so large ZIP codes do not look worse simply because more people live there. Relationships are measured with Spearman rank correlation, which suits skewed rates with a few extreme values. Every result describes ZIP-level patterns, not individual residents.
+
+```{r}
+#| label: tbl-data
+#| tbl-cap: "Records used in the analysis."
+
+tibble(
+  Dataset = c("Housing complaints (assigned to a ZIP code)",
+              "Vehicular crashes (located in an NYC ZIP code)",
+              "Emergency incidents (located in an NYC ZIP code)",
+              "Bus-lane segments",
+              "NYC ZIP-code areas analyzed"),
+  Records = c(sum(housing_summary$housing_complaints),
+              sum(sirta_summary$crashes),
+              sum(ems_summary$ems_incidents),
+              nrow(bus_lanes),
+              sum(!is.na(unique(combined_data[c("zip_data", "borough")])$borough)))
+) %>%
+  mutate(Records = format(Records, big.mark = ",")) %>%
+  kable(align = "lr")
+```
+
+# Geographic distribution of neighborhood conditions
+
+@fig-maps shows where each indicator is concentrated, before the relationships between them are examined. Housing complaints, crashes, and emergency incidents are shown as rates per 1,000 residents.
+
+```{r}
+#| label: fig-maps
+#| fig-cap: "Neighborhood indicators by ZIP code. Rate color scales are capped at the 98th percentile; grey areas indicate missing data."
+#| fig-subcap:
+#|   - "Median household income"
+#|   - "Housing complaints per 1,000 residents"
+#|   - "Vehicular crashes per 1,000 residents"
+#|   - "Emergency incidents per 1,000 residents"
+#| layout-ncol: 2
+#| fig-width: 5
+#| fig-height: 4.5
+
+rate_map("median_income", "Median income ($ thousands)",
+         labels = label_number(scale = 1e-3), cap = 1)
+rate_map("complaint_rate", "Complaints per 1,000")
+rate_map("crash_rate", "Crashes per 1,000")
+rate_map("ems_rate", "Incidents per 1,000")
+```
+
+Income is highest in Manhattan and lowest across much of the Bronx. Housing-complaint rates are highest in the Bronx and northern Manhattan, with pockets in Brooklyn, and lowest in Staten Island and most of Queens. Crash rates and emergency-incident rates are low in most ZIP codes and elevated in a small number of them. Elevated crash rates appear in a few ZIP codes in Manhattan, the Bronx, and Queens. The highest emergency-incident rates are mostly in Manhattan, where the maximum is about `r round(max(combined_data$ems_rate[combined_data$borough == "Manhattan"], na.rm = TRUE))` per 1,000 residents. These are likely business districts where the resident population understates the number of people present. The visual overlap between low-income areas and high complaint rates, especially in the Bronx, is the pattern tested in the next section.
+
+```{r}
+#| label: fig-distributions
+#| fig-cap: "Distribution of ZIP-code indicators (log scales). Bronx ZIP codes are shown in orange."
+#| fig-height: 5
+
+combined_data %>%
+  filter(!is.na(borough)) %>%
+  select(borough, median_income, complaint_rate, crash_rate, ems_rate) %>%
+  pivot_longer(-borough, names_to = "indicator", values_to = "value") %>%
+  filter(!is.na(value), value > 0) %>%
+  mutate(
+    indicator = factor(
+      indicator,
+      levels = c("median_income", "complaint_rate", "crash_rate", "ems_rate"),
+      labels = c("Median household income ($)", "Housing complaints per 1,000",
+                 "Crashes per 1,000", "Emergency incidents per 1,000")
+    ),
+    area = if_else(borough == "Bronx", "Bronx", "Other boroughs")
+  ) %>%
+  ggplot(aes(value, fill = area)) +
+  geom_histogram(bins = 20, color = "white") +
+  scale_x_log10(labels = lab_num) +
+  scale_fill_manual(
+    values = c("Bronx" = "#D55E00", "Other boroughs" = "grey60"),
+    name = NULL
+  ) +
+  facet_wrap(~ indicator, scales = "free") +
+  labs(x = NULL, y = "Number of ZIP codes") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+The rate variables are strongly right-skewed, with a few extreme ZIP codes, which is why the analysis uses log scales and rank correlation. Median income is top-coded at $250,000.
+
+# Relationships between neighborhood indicators
+
+Relationships are measured with Spearman's rank correlation ($\rho$) across ZIP-code areas, with $\rho$ magnitude of about 0.1 to 0.3 treated as weak, 0.3 to 0.5 as moderate, and above 0.5 as strong. @tbl-cor gives every coefficient. Boroughs contain few ZIP codes (the Bronx has `r n_zip("hc_ems", "Bronx")` and Staten Island `r n_zip("hc_ems", "Staten Island")` with complete data), so borough coefficients are imprecise. In the scatterplots, the fitted lines are for visual guidance only, and rate axes use a log scale because the distributions are heavily skewed.
+
+```{r}
+#| label: tbl-cor
+#| tbl-cap: "Spearman rank correlation by geography. An asterisk marks p < 0.05."
+
+cor_results %>%
+  mutate(cell = sprintf("%.2f%s", rho, if_else(p < 0.05, "*", ""))) %>%
+  select(label, group, cell) %>%
+  pivot_wider(names_from = group, values_from = cell) %>%
+  kable(col.names = c("Relationship", geo_groups), align = "lrrrrrr")
+```
+
+## Housing complaints and emergency incidents
+
+Citywide, the correlation between the housing-complaint rate and the emergency-incident rate is `r rho("hc_ems", "NYC")`, a weak positive association. In the Bronx it is `r rho("hc_ems", "Bronx")`, a moderate positive association that is clearly stronger than the citywide figure (@fig-hc-ems, @fig-hc-ems-boro). The Bronx is not unique: Staten Island (`r rho("hc_ems", "Staten Island")`, about a dozen ZIP codes) and Queens (`r rho("hc_ems", "Queens")`) are also positive, while Brooklyn (`r rho("hc_ems", "Brooklyn")`) and Manhattan (`r rho("hc_ems", "Manhattan")`) are slightly negative. In Manhattan the pattern is shaped by a handful of ZIP codes with very high incident rates, which are likely business districts whose small resident populations inflate their rates.
+
+```{r}
+#| label: fig-hc-ems
+#| fig-cap: "Housing complaint rate and emergency-incident rate by ZIP code (log scales). Bronx ZIP codes are highlighted."
+
+p_hc_ems <- relationship_plots(
+  "complaint_rate", "ems_rate",
+  "Housing complaints per 1,000 residents", "Emergency incidents per 1,000 residents",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+p_hc_ems$nyc
+```
+
+```{r}
+#| label: fig-hc-ems-boro
+#| fig-cap: "Housing complaint rate and emergency-incident rate, by borough (log scales, free axes)."
+#| fig-height: 6
+
+p_hc_ems$boro
+```
+
+## Vehicular crashes and emergency incidents
+
+The correlation between the crash rate and the emergency-incident rate is `r rho("crash_ems", "NYC")` citywide and `r rho("crash_ems", "Bronx")` in the Bronx, a moderate and a strong positive association (@fig-crash-ems, @fig-crash-ems-boro). It is positive in every borough (Manhattan `r rho("crash_ems", "Manhattan")`, Staten Island `r rho("crash_ems", "Staten Island")`, Brooklyn `r rho("crash_ems", "Brooklyn")`, Queens `r rho("crash_ems", "Queens")`), so this association is not specific to the Bronx. ZIP codes with more crashes per resident also tend to have more emergency incidents per resident, which suggests overlapping geographic patterns of transportation safety and emergency-service demand. Because crashes can themselves trigger emergency responses, part of this association may be built into the data.
+
+```{r}
+#| label: fig-crash-ems
+#| fig-cap: "Crash rate and emergency-incident rate by ZIP code (log scales). Bronx ZIP codes are highlighted."
+
+p_crash_ems <- relationship_plots(
+  "crash_rate", "ems_rate",
+  "Vehicular crashes per 1,000 residents", "Emergency incidents per 1,000 residents",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+p_crash_ems$nyc
+```
+
+```{r}
+#| label: fig-crash-ems-boro
+#| fig-cap: "Crash rate and emergency-incident rate, by borough (log scales, free axes)."
+#| fig-height: 6
+
+p_crash_ems$boro
+```
+
+## Household income and housing complaints
+
+Lower-income ZIP codes report more housing complaints per resident. The correlation is `r rho("inc_hc", "NYC")` citywide, a strong negative association, and `r rho("inc_hc", "Bronx")` in the Bronx (@fig-inc-hc, @fig-inc-hc-boro). It is negative in every borough (Staten Island `r rho("inc_hc", "Staten Island")`, Manhattan `r rho("inc_hc", "Manhattan")`, Queens `r rho("inc_hc", "Queens")`, Brooklyn `r rho("inc_hc", "Brooklyn")`) and is the most consistent result in this report. Bronx ZIP codes span roughly `r dollar(min(bronx$median_income, na.rm = TRUE), accuracy = 1000)` to `r dollar(max(bronx$median_income, na.rm = TRUE), accuracy = 1000)` in median income and include some of the highest complaint rates in the city (up to about `r comma(round(max(bronx$complaint_rate, na.rm = TRUE), -1))` per 1,000 residents), so they occupy the upper-left of the citywide plot.
+
+Two cautions apply. Median income is top-coded at $250,000 in the ACS, so several high-income ZIP codes share the same value. And complaint rates above 1,000 per 1,000 residents show that complaints accumulate over several years, so these rates are best read as comparisons between ZIP codes, not as annual per-person figures.
+
+```{r}
+#| label: fig-inc-hc
+#| fig-cap: "Median household income and housing complaint rate by ZIP code. Bronx ZIP codes are highlighted."
+
+p_inc_hc <- relationship_plots(
+  "median_income", "complaint_rate",
+  "Median household income", "Housing complaints per 1,000 residents",
+  scale_x_continuous(labels = label_dollar(scale = 1e-3, suffix = "k")),
+  scale_y_log10(labels = lab_num)
+)
+p_inc_hc$nyc
+```
+
+```{r}
+#| label: fig-inc-hc-boro
+#| fig-cap: "Median household income and housing complaint rate, by borough (free axes)."
+#| fig-height: 6
+
+p_inc_hc$boro
+```
+
+## NYC-wide versus the Bronx
+
+Taken together, the Bronx shows a moderate or strong association on all three relationships, and it is stronger than the citywide figure on each. But the Bronx is not an outlier in every comparison. Staten Island and Manhattan are equal or stronger on two of the three relationships, and the Bronx result for housing complaints and emergency incidents rests on only `r n_zip("hc_ems", "Bronx")` ZIP codes. The most defensible conclusion is that the Bronx combines the lowest incomes, the highest complaint rates, and a consistent link between housing complaints and emergency activity, which makes it a reasonable place to investigate further, not proof that the relationships are unique to it.
+
+# Transportation infrastructure and bus-lane distribution
+
+## Where the bus lanes are
+
+@tbl-bus summarizes bus-lane segments and length by borough, and @fig-bus-map shows bus-lane length per 1,000 residents by ZIP code. Many ZIP codes have no bus lanes at all, particularly in Queens and the Bronx (@tbl-bus), which creates a large cluster of zeros in the later scatterplots. Per-resident bus-lane length is highest in Manhattan and lower in the other boroughs.
+
+```{r}
+#| label: tbl-bus
+#| tbl-cap: "Bus-lane infrastructure by borough. Length is in the units of the source file (Shape_Leng; [confirm units, likely feet]); segments on ZIP boundaries are split evenly."
+
+bus_summary %>%
+  mutate(across(c(segments, total_length, per_1000), \(v) format(v, big.mark = ","))) %>%
+  kable(
+    col.names = c("Borough", "ZIP codes", "ZIP codes with bus lanes", "Segments",
+                  "Total length", "Length per 1,000 residents"),
+    align = "lrrrrr"
+  )
+```
+
+```{r}
+#| label: fig-bus-map
+#| fig-cap: "Bus-lane length per 1,000 residents by ZIP code (color scale capped at the 98th percentile; grey areas indicate missing data)."
+#| fig-height: 5
+
+rate_map("bus_lane_rate", "Bus-lane length per 1,000 residents")
+```
+
+## Bus lanes and crashes (exploratory)
+
+Across the city, the correlation between bus-lane length per resident and the crash rate is `r rho("bus_crash", "NYC")`, a weak positive association (@fig-bus-crash). By borough it is `r rho("bus_crash", "Manhattan")` in Manhattan, `r rho("bus_crash", "Brooklyn")` in Brooklyn, `r rho("bus_crash", "Queens")` in Queens, `r rho("bus_crash", "Bronx")` in the Bronx, and `r rho("bus_crash", "Staten Island")` in Staten Island (@tbl-cor, @fig-bus-crash-boro). ZIP codes with more bus-lane length tend, weakly, to have more crashes, but this comes almost entirely from Manhattan and does not appear elsewhere.
+
+There is also an important alternative explanation. Areas with more bus lanes may also have more streets and intersections, higher population density, more traffic, more commercial activity, and greater overall transportation activity. Dividing by residents does not remove any of these, and bus lanes are typically installed on busy corridors in the first place, so the association may simply reflect where traffic is heaviest. This is an exploratory result and not a major conclusion.
+
+```{r}
+#| label: fig-bus-crash
+#| fig-cap: "Bus-lane length and crash rate by ZIP code (square-root x axis, log y axis). Bronx ZIP codes are highlighted."
+
+p_bus_crash <- relationship_plots(
+  "bus_lane_rate", "crash_rate",
+  "Bus-lane length per 1,000 residents", "Vehicular crashes per 1,000 residents",
+  scale_x_sqrt(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+p_bus_crash$nyc
+```
+
+```{r}
+#| label: fig-bus-crash-boro
+#| fig-cap: "Bus-lane length and crash rate, by borough (free axes)."
+#| fig-height: 6
+
+p_bus_crash$boro
+```
+
+## Bus lanes and income
+
+The correlation between bus-lane length per 1,000 residents and median household income is `r rho("bus_inc", "NYC")` citywide (@fig-bus-inc). This analysis did not identify a consistent relationship between the two variables, which is better stated as an absence of evidence of a relationship than as evidence that none exists.
+
+```{r}
+#| label: fig-bus-inc
+#| fig-cap: "Bus-lane length per 1,000 residents and median household income by ZIP code (square-root x axis). Bronx ZIP codes are highlighted."
+
+p_bus_inc <- relationship_plots(
+  "bus_lane_rate", "median_income",
+  "Bus-lane length per 1,000 residents", "Median household income",
+  scale_x_sqrt(labels = lab_num),
+  scale_y_continuous(labels = label_dollar(scale = 1e-3, suffix = "k"))
+)
+p_bus_inc$nyc
+```
+
+These analyses give context about how bus-lane infrastructure is distributed, but they do not establish a direct relationship between bus lanes and neighborhood outcomes.
+
+# Discussion and areas for further investigation
+
+**What holds up.** Two findings are consistent across the city. Lower-income ZIP codes have higher housing-complaint rates in every borough, and ZIP codes with more crashes per resident have more emergency incidents per resident in every borough.
+
+**The Bronx.** The Bronx has the lowest incomes and some of the highest complaint rates. It shows a moderate link between complaints and emergency incidents ($\rho$ = `r rho("hc_ems", "Bronx")` versus `r rho("hc_ems", "NYC")` citywide), a strong link between crashes and incidents (`r rho("crash_ems", "Bronx")`), and a strong negative income-complaint link (`r rho("inc_hc", "Bronx")`). The housing-incident result is more pronounced than the citywide pattern, but Staten Island is higher and Manhattan and Brooklyn run the other way, so the Bronx should be described as notable but not unique.
+
+**Possible explanations (hypotheses, not findings).** Older and poorly maintained housing may affect residents' health and so raise demand for emergency services. Lower-income renters may also file more complaints, or higher-income areas may have more problems handled privately. Denser, busier ZIP codes may generate more complaints, crashes, and incidents at once.
+
+**Limitations.**
+
+- **Aggregation:** everything is measured at the ZIP-code level, so associations cannot be applied to individuals, and ZIP boundaries (ZCTA, modified ZCTA, and postal ZIP) do not match perfectly across datasets.
+- **Time windows:** the datasets may cover different years, and ACS income and population are from 2020 [confirm each window].
+- **Denominators:** resident population misstates activity in business districts and in ZIP codes with many commuters or visitors.
+- **Missing records:** crashes and incidents without coordinates are excluded.
+- **Emergency dataset:** [confirm whether it records ambulance (EMS) responses or the broader incidents handled by NYC Emergency Management. The label "EMS" should match what the data actually measure.]
+- **Reporting:** complaints depend on who chooses to report, and complaint counts do not identify distinct buildings.
+- **Statistical:** small borough samples, many tests (about two dozen), income top-coded at $250,000, and many zero values for bus lanes.
+- **Bus lanes:** segment lengths on ZIP boundaries are split evenly, and segments that do not match the street file count as zero.
+
+**Data needed to go further.**
+
+- Building-level housing data (violations, building age, rental share).
+- Ambulance dispatch data with response times.
+- Crash severity and injury counts.
+- Street length and traffic volume, to normalize bus lanes and crashes properly.
+- Daytime population.
+- Multivariable models with matched time periods.
+- A closer look at Bronx community districts.
+
+**Conclusion.** Housing complaints, crashes, and emergency incidents overlap geographically, and income is strongly tied to housing complaints. The Bronx stands out as a place where several of these conditions coincide, which makes it a sensible priority for further investigation, but these ZIP-level associations are a starting point and do not show cause.

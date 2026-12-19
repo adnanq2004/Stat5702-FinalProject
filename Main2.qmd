@@ -95,7 +95,7 @@ population_summary <- readRDS("pop_ny_2020.rds")
 
 ```
 
-``` {r}
+```{r}
 
 ems_response_sf <- st_as_sf(
   ems_response %>%
@@ -152,7 +152,7 @@ sirta_joined <- st_join(
 
 ```
 
-``` {r}
+```{r}
 
 lion_zips <- read_sf(
   dsn = "lion/lion.gdb",
@@ -211,7 +211,7 @@ bus_lane_zip <- bus_lanes %>%
 
 ```
 
-``` {r}
+```{r}
 
 housing_summary <- housing_complaints %>%
   mutate(
@@ -602,4 +602,8 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
 
 ```
 
+```{r}
 
+
+
+```

@@ -126,7 +126,7 @@ ems_summary <- ems_joined %>%
   filter(!is.na(modzcta)) %>%
   mutate(zip_data = clean_zip(modzcta)) %>%
   group_by(zip_data) %>%
-  sumarize(
+  summarize(
     ems_incidents = n(),
     .groups = "drop"
   )
@@ -177,7 +177,6 @@ combined_data <- nyc_map_with_boro %>%
   full_join(income_summary, by = "zip_data") %>%
   full_join(sirta_summary, by = "zip_data") %>%
   full_join(ems_summary, by = "zip_data") %>%
-  full_join(bus_lane_zip_summary, by = "zip_data") %>%
   full_join(population_summary, by = "zip_data") %>%
   full_join(complaint_summary, by = "zip_data") %>%
   full_join(fire_summary, by = "zip_data") %>%
@@ -196,6 +195,8 @@ map_data <- nyc_map_with_boro %>%
 borough_borders <- nyc_map_with_boro %>%
   group_by(borough) %>%
   summarise(.groups = "drop")
+
+analysis_data <- combined_data %>% filter(!is.na(borough))
 ```
 
 ```{r}

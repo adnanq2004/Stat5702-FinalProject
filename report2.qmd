@@ -1,0 +1,375 @@
+---
+title: "Report: Neighborhood Conditions Across NYC ZIP Codes"
+author: ""
+format:
+  pdf:
+    number-sections: true
+    geometry: margin=1in
+    fig-pos: "H"
+execute:
+  echo: false
+  warning: false
+  message: false
+  fig-width: 7
+  fig-height: 4.5
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+library(sf)
+library(tidyverse)
+library(tidycensus)
+library(tigris)
+library(scales)
+library(knitr)
+
+clean_zip <- function(x) {
+  x <- as.character(x)
+  x <- stringr::str_extract(x, "\\d{5}")
+  x <- stringr::str_pad(x, width = 5, side = "left", pad = "0")
+  x
+}
+
+vehicular_sirta <- read_csv("SIRTA.csv")
+ems_response <- read_csv("Emergency_Response_Incidents.csv")
+nyc_map <- read_sf("Zip_Code_Map/map.shp")
+fire_incidents <-read_csv("fire_incidents.csv")
+three11_complaints <- read_csv("311_complaints.csv")
+```
+
+```{r}
+#| label: census-data
+#| include: false
+
+# The ACS data were downloaded once and cached (code kept for reproducibility):
+#
+# ny_acs_all <- get_acs(geography = "zcta", variables = "B19013_001",
+#                       year = 2020, survey = "acs5", geometry = FALSE)
+# ny_state <- states(cb = TRUE, year = 2020) %>% filter(STUSPS == "NY")
+# ny_zctas <- zctas(cb = TRUE, year = 2020, filter_by = ny_state)
+# ny_zcta_codes <- ny_zctas %>% st_drop_geometry() %>% pull(GEOID20)
+# ny_acs <- ny_acs_all %>% filter(GEOID %in% ny_zcta_codes)
+# saveRDS(ny_acs, "mhi_ny_2020.rds")
+#
+# population_summary <- get_acs(geography = "zcta", variables = "B01003_001",
+#                               year = 2020, survey = "acs5", geometry = FALSE) %>%
+#   mutate(zip_data = clean_zip(GEOID)) %>%
+#   select(zip_data, population = estimate) %>%
+#   filter(zip_data %in% nyc_map_with_boro$modzcta)
+# saveRDS(population_summary, "pop_ny_2020.rds")
+
+ny_acs             <- readRDS("mhi_ny_2020.rds")
+population_summary <- readRDS("pop_ny_2020.rds")
+```
+
+```{r}
+#| label: spatial-prep
+#| include: false
+
+ems_response_sf <- st_as_sf(
+  ems_response %>%
+    filter(!is.na(Longitude), !is.na(Latitude)) %>%
+  coords = c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+vehicular_sirta_sf <- st_as_sf(
+  vehicular_sirta %>% filter(!is.na(Longitude), !is.na(Latitude)),
+  coords = c("Longitude", "Latitude"),
+  crs = 4326,
+  remove = FALSE
+)
+
+# Borough from the first three digits of the ZIP code.
+nyc_map_with_boro <- nyc_map %>%
+  mutate(
+    zip_prefix = substr(as.character(modzcta), 1, 3),
+    borough = case_when(
+      zip_prefix %in% c("100", "101", "102") ~ "Manhattan",
+      zip_prefix == "103" ~ "Staten Island",
+      zip_prefix == "104" ~ "Bronx",
+      zip_prefix == "112" ~ "Brooklyn",
+      zip_prefix %in% c("111", "113", "114", "116") ~ "Queens",
+      modzcta %in% c("11001", "11004", "11005", "11040") ~ "Queens",
+      TRUE ~ "Other"
+    )
+  ) %>%
+  filter(borough != "Other")
+
+ems_joined <- st_join(
+  st_transform(ems_response_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+
+sirta_joined <- st_join(
+  st_transform(vehicular_sirta_sf, st_crs(nyc_map_with_boro)),
+  nyc_map_with_boro %>% select(modzcta, borough),
+  join = st_within
+)
+```
+
+```{r}
+#| label: zip-summaries
+#| include: false
+
+income_summary <- ny_acs %>%
+  mutate(zip_data = clean_zip(GEOID)) %>%
+  filter(!is.na(zip_data), zip_data != "") %>%
+  select(zip_data, median_income = estimate, income_moe = moe)
+
+ems_summary <- ems_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  sumarize(
+    ems_incidents = n(),
+    .groups = "drop"
+  )
+
+sirta_summary <- sirta_joined %>%
+  st_drop_geometry() %>%
+  filter(!is.na(modzcta)) %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  group_by(zip_data) %>%
+  summarise(crashes = n(), .groups = "drop")
+
+fire_summary <- fire_incidents %>%
+  mutate(zip_data = clean_zip(ZIP_CODE)) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(fire_incidents = n())
+
+complaint_types <- three11_complaints %>%
+  mutate(
+    zip_data = clean_zip(`Incident Zip`),
+    problem_type = `Problem (formerly Complaint Type)`
+  ) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data, problem_type) %>%
+  summarise(
+    complaint_count = n(),
+    .groups = "drop"
+  )
+
+complaint_summary <- complaint_types %>%
+  group_by(zip_data) %>%
+  summarise(
+    unique_problem_types = n_distinct(problem_type),
+    complaint_total = sum(complaint_count),
+    .groups = "drop"
+  )
+```
+
+```{r}
+#| label: combine
+#| include: false
+
+combined_data <- nyc_map_with_boro %>%
+  st_drop_geometry() %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  select(zip_data, borough) %>%
+  distinct() %>%
+  full_join(income_summary, by = "zip_data") %>%
+  full_join(sirta_summary, by = "zip_data") %>%
+  full_join(ems_summary, by = "zip_data") %>%
+  full_join(bus_lane_zip_summary, by = "zip_data") %>%
+  full_join(population_summary, by = "zip_data") %>%
+  full_join(complaint_summary, by = "zip_data") %>%
+  full_join(fire_summary, by = "zip_data") %>%
+  arrange(zip_data) %>%
+  mutate(
+    crash_rate = crashes / population * 1000,
+    ems_rate = ems_incidents / population * 1000,
+    fire_rate = fire_incidents / population * 1000,
+    complaint_rate = complaint_total / population * 1000
+  )
+
+map_data <- nyc_map_with_boro %>%
+  mutate(zip_data = clean_zip(modzcta)) %>%
+  left_join(combined_data %>% select(-borough), by = "zip_data")
+
+borough_borders <- nyc_map_with_boro %>%
+  group_by(borough) %>%
+  summarise(.groups = "drop")
+```
+
+```{r}
+#| label: helpers
+#| include: false
+
+lab_num <- label_comma(drop0trailing = TRUE)
+
+# Choropleth map; the color scale is capped at a percentile so that a few
+# extreme ZIP codes do not wash out the rest of the map.
+rate_map <- function(col, legend_name, labels = waiver(), cap = 0.98) {
+  upper <- quantile(map_data[[col]], cap, na.rm = TRUE)
+  ggplot(map_data) +
+    geom_sf(aes(fill = .data[[col]]), color = "white", linewidth = 0.1) +
+    geom_sf(data = borough_borders, fill = NA, color = "black", linewidth = 0.4) +
+    scale_fill_viridis_c(
+      option = "plasma", name = legend_name, labels = labels,
+      limits = c(NA, upper), oob = squish
+    ) +
+    theme_void() +
+    theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"))
+}
+
+# Scatterplots: one citywide plot (Bronx highlighted) and one panel per borough.
+relationship_plots <- function(x, y, xlab, ylab, xscale, yscale) {
+  d <- combined_data %>%
+    filter(!is.na(borough), !is.na(.data[[x]]), !is.na(.data[[y]])) %>%
+    mutate(area = if_else(borough == "Bronx", "Bronx", "Other boroughs"))
+
+  base <- ggplot(d, aes(x = .data[[x]], y = .data[[y]])) +
+    xscale + yscale +
+    labs(x = xlab, y = ylab) +
+    theme_minimal()
+
+  list(
+    nyc = base +
+      geom_point(aes(color = area), size = 2.2, alpha = 0.75) +
+      geom_smooth(method = "lm", se = FALSE, color = "grey25", linewidth = 0.7) +
+      scale_color_manual(
+        values = c("Bronx" = "#D55E00", "Other boroughs" = "grey60"),
+        name = NULL
+      ) +
+      theme(legend.position = "bottom"),
+    boro = base +
+      geom_point(size = 1.8, alpha = 0.75) +
+      geom_smooth(method = "lm", se = FALSE, color = "#0072B2", linewidth = 0.7) +
+      facet_wrap(~ borough, scales = "free")
+  )
+}
+
+# Spearman correlations for every relationship, citywide and by borough.
+rel_pairs <- tribble(
+  ~key,         ~label,                  ~x,               ~y,
+  "hc_ems",     "Complaints vs. EMS",    "complaint_rate", "ems_rate",
+  "crash_ems",  "Crashes vs. EMS",       "crash_rate",     "ems_rate",
+  "inc_hc",     "Income vs. complaints", "median_income",  "complaint_rate",
+  "bus_crash",  "Bus lanes vs. crashes", "bus_lane_rate",  "crash_rate",
+  "bus_inc",    "Bus lanes vs. income",  "bus_lane_rate",  "median_income"
+)
+geo_groups <- c("NYC", "Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
+
+cor_results <- expand_grid(rel_pairs, group = geo_groups) %>%
+  mutate(res = pmap(list(x, y, group), \(x, y, g) {
+    d  <- combined_data %>% filter(!is.na(borough), g == "NYC" | borough == g)
+    ok <- complete.cases(d[[x]], d[[y]])
+    ct <- cor.test(d[[x]][ok], d[[y]][ok], method = "spearman", exact = FALSE)
+    tibble(rho = unname(ct$estimate), p = ct$p.value, n = sum(ok))
+  })) %>%
+  unnest(res)
+
+# Helpers so the text below always quotes the computed values.
+rho   <- function(k, g) sprintf("%.2f", cor_results$rho[cor_results$key == k & cor_results$group == g])
+n_zip <- function(k, g) cor_results$n[cor_results$key == k & cor_results$group == g]
+
+bronx <- combined_data %>% filter(borough == "Bronx")
+```
+
+# Introduction: Understanding neighborhood disparities
+
+[Introduction to narrative]
+
+[Main questions report focuses on] []
+
+
+## Data
+
+[Describe datasets]
+[Describe rates vs count]
+
+[[Table of datasets]]
+[[Table of counts vs rates for each dataset]]
+
+# Body 1: Overall Distribution of individual indicators
+
+## [Each indicator is mapped, to show concentration] 
+
+[[multiple map chloropleths, use raw counts]]
+
+[analyze distributions]
+- [311 complaints, crash counts, fire incidents have high concentrations in west part of bronx and easy part of brooklyn]
+- [income is high in manhattan, low in bronx]
+- [high ems incidents in part of southern manhattan and adjacent brooklyn part]
+- [other things]
+
+## [distribution of some variables in a table/histogram]
+
+[[multiple histograms, use rates]][color by borough]
+
+- [income across zip codes/borough]
+- [311 complaints across zip codes/borough]
+- crashes across zip codes/borough]
+- [ems incidencets across zip codes/borough]
+- [fire incidents across zip codes/borough]
+
+# Body 2: Relationships between indicators
+
+[describe how relationships are measured]
+[Spearman's rank correlation across ZIP code areas,] [0.1 to 0.3 treated as weak, 0.3 to 0.5 as moderate, and above 0.5 as strong]
+
+[[table of all correlations that will show up for: nyc, each of the boroughs]]
+
+[describe conditions/settings of graphs] [use log_scale for x and y]
+
+[for each relationship, explain general correlation relationship] [speculate on reasons for some of them]
+
+## income x 311 complaints rate
+
+[weak negative correlation across all boroughs and nyc proper] [exception: staten island, but staten island has too few zip codes]
+[not very strong connection means income holds small weight/effect on rate of 311 complaints]
+
+## income x fire rate
+
+[generally weak negative correaltion in nyc, and most of the boroughs] [BUT: bronx has strong negative correlation, similar to staten island]
+
+## crashes x fire rate
+
+[generally strong positive correlation in all boroughs and nyc proper] [bronx is only middle of the road] [queens has lowest correlation, its values are very concentrated]
+
+## crashes x 311 complaints rate
+
+[all weak positive correlation in boroughs and nyc proper] [bronx has the highest correlation, but thats not obvious based on the scatter plot + line of best fit]
+
+## crashes x ems rate
+
+[positive correlation across all 5 boroughs and nyc] [bronx has strong positive correlation, the best based on its line of best fit]
+
+## fire x ems rate
+
+[very strong positive correlation in all 5 boroughs and nyc] [exception in queens, slightly lower]
+
+## 311 complaints rate x ems rate
+
+[mostly weak positive correlation across 5 boroughs and nyc] [bronx has very strong positive correlation]
+
+[repeat stand out statistics] [bronx stands out in income x fire rate] [see if any borough repeatedly displays opposite tendency as bronx in comparison to overall nyc, for example is a borough lower than nyc if bronx is higher than nyc as a whole etc]
+
+# Body 3: Discussion Further
+
+## findings
+
+[what holds up, relationship of indicators across neighborhoods, how many uphold same patterns across all of nyc, in specific boroughs, etc] 
+[bronx specifically, its relation to indicators]
+[possible explanations: hypothesis, not findings]
+
+## Limitations
+
+- [aggregation] [everything measured at zip-code level, associations cant be applied to indivudals] [zip boundaries are not perfect match for all datsets]
+- [time window] [many datsets cover different type, not fully synchronized] [geographic patterns can be mismatched]
+- [rate based on population] [population can mistate activity in business districts, commutors, visitors, etc]
+- [missing records] [some datasets have incomplete records/recordings]
+- [statistical limitations] [some data is limited] [nycacs caps median income to 250k, many 0 values sometimes] [etc etc idk what to add]
+
+## future steps
+
+# Conclusion:
+
+# Sources

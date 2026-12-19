@@ -70,7 +70,7 @@ population_summary <- readRDS("pop_ny_2020.rds")
 
 ems_response_sf <- st_as_sf(
   ems_response %>%
-    filter(!is.na(Longitude), !is.na(Latitude)) %>%
+    filter(!is.na(Longitude), !is.na(Latitude)),
   coords = c("Longitude", "Latitude"),
   crs = 4326,
   remove = FALSE
@@ -203,10 +203,18 @@ borough_borders <- nyc_map_with_boro %>%
 #| include: false
 
 lab_num <- label_comma(drop0trailing = TRUE)
+lab_k   <- label_dollar(scale = 1e-3, suffix = "k")
+usd     <- function(x) paste0("\\$", format(round(x), big.mark = ","))   # escaped for PDF
 
-# Choropleth map; the color scale is capped at a percentile so that a few
-# extreme ZIP codes do not wash out the rest of the map.
-rate_map <- function(col, legend_name, labels = waiver(), cap = 0.98) {
+boroughs  <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
+boro_cols <- c(
+  "Bronx" = "#D55E00", "Brooklyn" = "#0072B2", "Manhattan" = "#009E73",
+  "Queens" = "#CC79A7", "Staten Island" = "#E69F00"
+)
+
+# Choropleth map of raw counts. The color scale is capped at a percentile so
+# that a few extreme ZIP codes do not wash out the rest of the map.
+count_map <- function(col, legend_name, labels = waiver(), cap = 0.98) {
   upper <- quantile(map_data[[col]], cap, na.rm = TRUE)
   ggplot(map_data) +
     geom_sf(aes(fill = .data[[col]]), color = "white", linewidth = 0.1) +
@@ -219,157 +227,445 @@ rate_map <- function(col, legend_name, labels = waiver(), cap = 0.98) {
     theme(legend.position = "bottom", legend.key.width = unit(1.2, "cm"))
 }
 
-# Scatterplots: one citywide plot (Bronx highlighted) and one panel per borough.
-relationship_plots <- function(x, y, xlab, ylab, xscale, yscale) {
-  d <- combined_data %>%
-    filter(!is.na(borough), !is.na(.data[[x]]), !is.na(.data[[y]])) %>%
+# One figure per relationship: a citywide panel (Bronx highlighted) followed by
+# one panel for each borough. Both axes are on a log scale.
+relationship_plot <- function(x, y, xlab, ylab, xscale, yscale) {
+  d <- analysis_data %>%
+    filter(!is.na(.data[[x]]), !is.na(.data[[y]])) %>%
     mutate(area = if_else(borough == "Bronx", "Bronx", "Other boroughs"))
 
-  base <- ggplot(d, aes(x = .data[[x]], y = .data[[y]])) +
-    xscale + yscale +
-    labs(x = xlab, y = ylab) +
-    theme_minimal()
+  dd <- bind_rows(
+    d %>% mutate(panel = "NYC"),
+    d %>% mutate(panel = borough)
+  ) %>%
+    mutate(panel = factor(panel, levels = c("NYC", boroughs)))
 
-  list(
-    nyc = base +
-      geom_point(aes(color = area), size = 2.2, alpha = 0.75) +
-      geom_smooth(method = "lm", se = FALSE, color = "grey25", linewidth = 0.7) +
-      scale_color_manual(
-        values = c("Bronx" = "#D55E00", "Other boroughs" = "grey60"),
-        name = NULL
-      ) +
-      theme(legend.position = "bottom"),
-    boro = base +
-      geom_point(size = 1.8, alpha = 0.75) +
-      geom_smooth(method = "lm", se = FALSE, color = "#0072B2", linewidth = 0.7) +
-      facet_wrap(~ borough, scales = "free")
-  )
+  ggplot(dd, aes(x = .data[[x]], y = .data[[y]])) +
+    geom_point(aes(color = area), size = 1.8, alpha = 0.75) +
+    geom_smooth(method = "lm", se = FALSE, color = "grey25", linewidth = 0.6) +
+    scale_color_manual(
+      values = c("Bronx" = "#D55E00", "Other boroughs" = "grey55"),
+      name = NULL
+    ) +
+    xscale + yscale +
+    facet_wrap(~ panel, scales = "free", ncol = 2) +
+    labs(x = xlab, y = ylab) +
+    theme_minimal() +
+    theme(legend.position = "bottom")
 }
 
 # Spearman correlations for every relationship, citywide and by borough.
 rel_pairs <- tribble(
-  ~key,         ~label,                  ~x,               ~y,
-  "hc_ems",     "Complaints vs. EMS",    "complaint_rate", "ems_rate",
-  "crash_ems",  "Crashes vs. EMS",       "crash_rate",     "ems_rate",
-  "inc_hc",     "Income vs. complaints", "median_income",  "complaint_rate",
-  "bus_crash",  "Bus lanes vs. crashes", "bus_lane_rate",  "crash_rate",
-  "bus_inc",    "Bus lanes vs. income",  "bus_lane_rate",  "median_income"
+  ~key,         ~label,                ~x,               ~y,
+  "inc_311",    "Income vs. 311",      "median_income",  "complaint_rate",
+  "inc_fire",   "Income vs. fire",     "median_income",  "fire_rate",
+  "crash_fire", "Crashes vs. fire",    "crash_rate",     "fire_rate",
+  "crash_311",  "Crashes vs. 311",     "crash_rate",     "complaint_rate",
+  "crash_ems",  "Crashes vs. OEM",     "crash_rate",     "ems_rate",
+  "fire_ems",   "Fire vs. OEM",        "fire_rate",      "ems_rate",
+  "c311_ems",   "311 vs. OEM",         "complaint_rate", "ems_rate"
 )
-geo_groups <- c("NYC", "Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
+geo_groups <- c("NYC", "Non-Bronx", boroughs)
+
+in_group <- function(b, g) {
+  if (g == "NYC") rep(TRUE, length(b))
+  else if (g == "Non-Bronx") b != "Bronx"
+  else b == g
+}
 
 cor_results <- expand_grid(rel_pairs, group = geo_groups) %>%
   mutate(res = pmap(list(x, y, group), \(x, y, g) {
-    d  <- combined_data %>% filter(!is.na(borough), g == "NYC" | borough == g)
+    d  <- analysis_data %>% filter(in_group(borough, g))
     ok <- complete.cases(d[[x]], d[[y]])
     ct <- cor.test(d[[x]][ok], d[[y]][ok], method = "spearman", exact = FALSE)
     tibble(rho = unname(ct$estimate), p = ct$p.value, n = sum(ok))
   })) %>%
   unnest(res)
 
-# Helpers so the text below always quotes the computed values.
+# Helpers so the text always quotes the computed values.
 rho   <- function(k, g) sprintf("%.2f", cor_results$rho[cor_results$key == k & cor_results$group == g])
 n_zip <- function(k, g) cor_results$n[cor_results$key == k & cor_results$group == g]
+strength <- function(k, g) {
+  a <- abs(cor_results$rho[cor_results$key == k & cor_results$group == g])
+  case_when(a < 0.1 ~ "negligible", a < 0.3 ~ "weak", a < 0.5 ~ "moderate", TRUE ~ "strong")
+}
+rho_list <- function(k, groups = boroughs) {
+  paste0(groups, " ", map_chr(groups, \(g) rho(k, g)), collapse = ", ")
+}
+top_group <- function(k, groups = boroughs) {
+  r <- map_dbl(groups, \(g) cor_results$rho[cor_results$key == k & cor_results$group == g])
+  groups[which.max(r)]
+}
 
-bronx <- combined_data %>% filter(borough == "Bronx")
+# How each borough compares with the citywide coefficient.
+cmp <- cor_results %>%
+  select(label, group, rho) %>%
+  pivot_wider(names_from = group, values_from = rho)
+n_stronger <- map_int(boroughs, \(b) sum(abs(cmp[[b]]) > abs(cmp$NYC))) %>% set_names(boroughs)
+n_opposite <- map_int(boroughs, \(b) sum(sign(cmp[[b]]) != sign(cmp$NYC))) %>% set_names(boroughs)
+same_sign  <- sapply(boroughs, \(b) sign(cmp[[b]]) == sign(cmp$NYC))
+n_consistent <- sum(rowSums(same_sign) == length(boroughs))
+
+indicators <- c("median_income", "complaint_rate", "crash_rate", "ems_rate", "fire_rate")
+med <- function(col, g) {
+  d <- if (g == "NYC") analysis_data else filter(analysis_data, borough == g)
+  median(d[[col]], na.rm = TRUE)
+}
 ```
 
 # Introduction: Understanding neighborhood disparities
 
-[Introduction to narrative]
+[Introduction to narrative] New York City neighborhoods differ sharply in []. These differences are usually studied one at a time, but looking at several indicators together can show where they overlap and which areas may warrant a closer look from city agencies.
 
 [Main questions report focuses on] []
 
 
 ## Data
 
-[Describe datasets]
-[Describe rates vs count]
+- **Median household income and population:** ACS 5-year estimates for 2016-2020, using tables B19013 (median household income) and B01003 (total population).
+- **Vehicular collisions:** NYC Department of Transportation (DOT) serious-injury crash records collected through the SIRTA program. 2022-2024.
+- **Emergency response incidents:** NYC Emergency Management (NYCEM) records of emergency incidents.2017–2022.
+- **Fire Incidents:** Fire Department of New York City (FDNY) incidents reports. 2022-2024.
+- **311 service requests:** requests made to NYC 311 and assigned to a ZIP code from the incident address. 2022.
 
-[[Table of datasets]]
-[[Table of counts vs rates for each dataset]]
+All datasets were standardized to a common set of modified ZIP Code Tabulation Areas (ZCTAs) to support geographic comparisons. Records containing geographic coordinates were assigned to the corresponding ZIP-code area through spatial matching, while datasets containing ZIP-code identifiers were standardized using their reported ZIP codes. Records that could not be reliably assigned to an analyzed area were excluded.
+
+Raw counts show the volume of recorded activity. To compare neighborhoods fairly, counts are also converted to rates per 1,000 residents using the ACS population as a common denominator (@tbl-rates). These are accumulated rates over each dataset's observation period (one year for 311, three years for crashes and fire, six years for OEM), not annual rates, so their magnitudes should not be compared across indicators. They are meant to compare ZIP codes with one another within an indicator.
+
+```{r}
+#| label: tbl-data
+#| tbl-cap: "Datasets and records used in the analysis."
+
+tibble(
+  Dataset = c("311 service requests", "Serious-injury vehicular crashes",
+              "OEM emergency incidents", "Fire incidents",
+              "Median household income", "Population",
+              "NYC ZIP-code areas analyzed"),
+  Source = c("NYC 311", "NYC DOT (SIRTA)", "NYC Emergency Management",
+             "FDNY", "ACS 5-year", "ACS 5-year", "MODZCTA"),
+  Period = c("2022", "2022--2024", "2017--2022", "2022--2024",
+             "2016--2020", "2016--2020", ""),
+  Records = c(sum(analysis_data$complaint_total, na.rm = TRUE),
+              sum(analysis_data$crashes, na.rm = TRUE),
+              sum(analysis_data$ems_incidents, na.rm = TRUE),
+              sum(analysis_data$fire_incidents, na.rm = TRUE),
+              sum(!is.na(analysis_data$median_income)),
+              sum(!is.na(analysis_data$population)),
+              nrow(analysis_data))
+) %>%
+  mutate(Records = format(Records, big.mark = ",")) %>%
+  kable(align = "lllr")
+```
+
+```{r}
+#| label: tbl-rates
+#| tbl-cap: "Total recorded activity and rate per 1,000 residents (in parentheses), by borough."
+
+fmt <- function(n, pop) paste0(format(round(n), big.mark = ","), " (", number(n / pop * 1000, accuracy = 0.1), ")")
+
+summ <- function(d) {
+  d %>% summarise(
+    Population = sum(population, na.rm = TRUE),
+    `311 requests` = fmt(sum(complaint_total, na.rm = TRUE), sum(population, na.rm = TRUE)),
+    Crashes = fmt(sum(crashes, na.rm = TRUE), sum(population, na.rm = TRUE)),
+    `OEM incidents` = fmt(sum(ems_incidents, na.rm = TRUE), sum(population, na.rm = TRUE)),
+    `Fire incidents` = fmt(sum(fire_incidents, na.rm = TRUE), sum(population, na.rm = TRUE))
+  )
+}
+
+bind_rows(
+  analysis_data %>% group_by(Borough = borough) %>% summ(),
+  analysis_data %>% summ() %>% mutate(Borough = "NYC")
+) %>%
+  select(Borough, everything()) %>%
+  mutate(Population = format(Population, big.mark = ",")) %>%
+  kable(align = "lrrrrr")
+```
 
 # Body 1: Overall Distribution of individual indicators
 
-## [Each indicator is mapped, to show concentration] 
+## Where the indicators raw scores are concentrated 
 
-[[multiple map chloropleths, use raw counts]]
+@fig-maps maps the raw count of each indicator by ZIP code. Because counts mostly reflect population and ZIP-code size, the maps show where activity is concentrated.
 
-[analyze distributions]
-- [311 complaints, crash counts, fire incidents have high concentrations in west part of bronx and easy part of brooklyn]
-- [income is high in manhattan, low in bronx]
-- [high ems incidents in part of southern manhattan and adjacent brooklyn part]
-- [other things]
+```{r}
+#| label: fig-maps
+#| fig-cap: "Neighborhood indicators by ZIP code (raw counts). Color scales are capped at the 98th percentile; grey areas indicate missing data."
+#| fig-subcap:
+#|   - "Median household income"
+#|   - "311 service requests"
+#|   - "Serious-injury vehicular crashes"
+#|   - "OEM emergency incidents"
+#|   - "Fire incidents"
+#| layout-ncol: 2
+#| fig-width: 5
+#| fig-height: 4.3
 
-## [distribution of some variables in a table/histogram]
+count_map("median_income", "Median income ($ thousands)",
+          labels = label_number(scale = 1e-3), cap = 1)
+count_map("complaint_total", "311 requests")
+count_map("crashes", "Crashes")
+count_map("ems_incidents", "OEM incidents")
+count_map("fire_incidents", "Fire incidents")
+```
 
-[[multiple histograms, use rates]][color by borough]
+- **311 requests, crashes, and fire incidents** have high counts in the same parts of the city: the western Bronx and central and eastern Brooklyn.
+- **Income** is highest in Manhattan and lowest in the Bronx, with Staten Island and eastern Queens in between.
+- **OEM incidents** are low in most ZIP codes and concentrated in southern Manhattan and the neighboring parts of Brooklyn.
+- **Staten Island and most of Queens** have low counts on most indicators.
 
-- [income across zip codes/borough]
-- [311 complaints across zip codes/borough]
-- crashes across zip codes/borough]
-- [ems incidencets across zip codes/borough]
-- [fire incidents across zip codes/borough]
+## How the indicators rates are distributed
 
-# Body 2: Relationships between indicators
+@fig-hist shows how each indicator is distributed across ZIP codes as rates per 1,000 residents, and @tbl-medians gives the typical (median) ZIP-code value for each borough.
 
-[describe how relationships are measured]
-[Spearman's rank correlation across ZIP code areas,] [0.1 to 0.3 treated as weak, 0.3 to 0.5 as moderate, and above 0.5 as strong]
+```{r}
+#| label: fig-hist
+#| fig-cap: "Distribution of ZIP-code indicators by borough (log scales)."
+#| fig-height: 7
 
-[[table of all correlations that will show up for: nyc, each of the boroughs]]
+hist_data <- analysis_data %>%
+  select(borough, all_of(indicators)) %>%
+  pivot_longer(-borough, names_to = "indicator", values_to = "value") %>%
+  filter(!is.na(value), value > 0) %>%
+  mutate(indicator = factor(
+    indicator,
+    levels = indicators,
+    labels = c("Median household income ($)", "311 requests per 1,000",
+               "Crashes per 1,000", "OEM incidents per 1,000",
+               "Fire incidents per 1,000")
+  ))
 
-[describe conditions/settings of graphs] [use log_scale for x and y]
+ggplot(hist_data, aes(x = value, fill = borough)) +
+  geom_histogram(bins = 20, color = "white", linewidth = 0.2) +
+  scale_x_log10(labels = lab_num) +
+  scale_fill_manual(values = boro_cols, name = NULL) +
+  facet_wrap(~ indicator, scales = "free", ncol = 2) +
+  labs(x = NULL, y = "Number of ZIP codes") +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
 
-[for each relationship, explain general correlation relationship] [speculate on reasons for some of them]
+```{r}
+#| label: tbl-medians
+#| tbl-cap: "Median ZIP-code value of each indicator, by borough."
 
-## income x 311 complaints rate
+bind_rows(
+  analysis_data %>%
+    group_by(Borough = borough) %>%
+    summarise(across(all_of(indicators), \(v) median(v, na.rm = TRUE)),
+              `ZIP codes` = n(), .groups = "drop"),
+  analysis_data %>%
+    summarise(across(all_of(indicators), \(v) median(v, na.rm = TRUE)),
+              `ZIP codes` = n()) %>%
+    mutate(Borough = "NYC")
+) %>%
+  mutate(
+    median_income = number(median_income, accuracy = 1, big.mark = ","),
+    across(c(complaint_rate, crash_rate, ems_rate, fire_rate), \(v) number(v, accuracy = 0.1))
+  ) %>%
+  kable(
+    col.names = c("Borough", "Income ($)", "311 / 1,000", "Crashes / 1,000",
+                  "OEM / 1,000", "Fire / 1,000", "ZIP codes"),
+    align = "lrrrrrr"
+  )
+```
 
-[weak negative correlation across all boroughs and nyc proper] [exception: staten island, but staten island has too few zip codes]
-[not very strong connection means income holds small weight/effect on rate of 311 complaints]
+- **Income:** ZIP-code medians cluster in the middle of the range with a long upper tail. The Bronx sits at the low end (median `r usd(med("median_income", "Bronx"))` versus `r usd(med("median_income", "NYC"))` citywide). Median income is top-coded at \$250,000 in the ACS.
+- **311 requests:** the typical ZIP code has about `r number(med("complaint_rate", "NYC"), accuracy = 1)` requests per 1,000 residents (2022 only), with a few ZIP codes far above the rest.
+- **Crashes:** rates are comparatively narrow, a median of about `r number(med("crash_rate", "NYC"), accuracy = 0.1)` per 1,000 residents over three years, with a small number of high ZIP codes.
+- **OEM incidents:** most ZIP codes are near `r number(med("ems_rate", "NYC"), accuracy = 0.1)` per 1,000 residents, with a handful of extreme values. The highest are in Manhattan, likely in business districts where the resident population understates the number of people present.
+- **Fire incidents:** the typical ZIP code has about `r number(med("fire_rate", "NYC"), accuracy = 1)` incidents per 1,000 residents over three years, and a few ZIP codes reach about 1,000.
 
-## income x fire rate
+All five distributions are right-skewed, with a few extreme ZIP codes, which is why the relationships below use log scales and a rank-based correlation.
 
-[generally weak negative correaltion in nyc, and most of the boroughs] [BUT: bronx has strong negative correlation, similar to staten island]
+# Relationships between indicators
 
-## crashes x fire rate
+## How relationships are measured
 
-[generally strong positive correlation in all boroughs and nyc proper] [bronx is only middle of the road] [queens has lowest correlation, its values are very concentrated]
+Relationships are measured with Spearman's rank correlation ($\rho$) across ZIP-code areas. A coefficient with a magnitude of about 0.1 to 0.3 is treated as weak, 0.3 to 0.5 as moderate, and above 0.5 as strong. Spearman's coefficient depends only on the ranking of the ZIP codes, so it is not distorted by the extreme values. @tbl-cor gives every coefficient, citywide, outside the Bronx, and for each borough.
 
-## crashes x 311 complaints rate
+Each figure below has a citywide panel, with Bronx ZIP codes highlighted, followed by a panel for each borough. Both axes are on a log scale because every indicator is right-skewed. The fitted lines are least-squares fits on the log scale and are for visual guidance only. The coefficient depends on ranks, not on the slope of the line, so a high coefficient does not always look like a steep line. In the scatterplots, the fitted lines are for visual guidance only, and rate axes use a log scale because the distributions are heavily skewed.
 
-[all weak positive correlation in boroughs and nyc proper] [bronx has the highest correlation, but thats not obvious based on the scatter plot + line of best fit]
+```{r}
+#| label: tbl-cor
+#| tbl-cap: "Spearman rank correlation by geography. An asterisk marks p < 0.05."
 
-## crashes x ems rate
+cor_results %>%
+  mutate(cell = sprintf("%.2f%s", rho, if_else(p < 0.05, "*", ""))) %>%
+  select(label, group, cell) %>%
+  pivot_wider(names_from = group, values_from = cell) %>%
+  kable(col.names = c("Relationship", geo_groups), align = "lrrrrrrr")
+```
 
-[positive correlation across all 5 boroughs and nyc] [bronx has strong positive correlation, the best based on its line of best fit]
+## Income and 311 requests
 
-## fire x ems rate
+Higher-income ZIP codes tend to have slightly lower 311 request rates, but the association is weak citywide ($\rho$ = `r rho("inc_311", "NYC")`, @fig-inc-311). The Bronx is almost identical to the city as a whole (`r rho("inc_311", "Bronx")`). Manhattan (`r rho("inc_311", "Manhattan")`) and Staten Island (`r rho("inc_311", "Staten Island")`) are moderately negative, Queens is close to zero (`r rho("inc_311", "Queens")`), and Brooklyn is the only borough with a positive sign (`r rho("inc_311", "Brooklyn")`). Staten Island's coefficient rests on only `r n_zip("inc_311", "Staten Island")` ZIP codes.
+A weak relationship means income carries little weight in explaining differences in 311 rates. A plausible reason is that []
 
-[very strong positive correlation in all 5 boroughs and nyc] [exception in queens, slightly lower]
+```{r}
+#| label: fig-inc-311
+#| fig-cap: "Median household income and 311 request rate (log scales)."
+#| fig-height: 7.5
 
-## 311 complaints rate x ems rate
+relationship_plot(
+  "median_income", "complaint_rate",
+  "Median household income (log scale)", "311 requests per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_k), scale_y_log10(labels = lab_num)
+)
+```
 
-[mostly weak positive correlation across 5 boroughs and nyc] [bronx has very strong positive correlation]
+## Income and fire incidents
 
-[repeat stand out statistics] [bronx stands out in income x fire rate] [see if any borough repeatedly displays opposite tendency as bronx in comparison to overall nyc, for example is a borough lower than nyc if bronx is higher than nyc as a whole etc]
+Citywide, higher income is weakly associated with fewer fire incidents per resident ($\rho$ = `r rho("inc_fire", "NYC")`, @fig-inc-fire). The Bronx stands out: its coefficient is `r rho("inc_fire", "Bronx")`, a strong negative association, so within the Bronx the lowest-income ZIP codes have markedly more fire incidents per resident. Staten Island is similarly strong (`r rho("inc_fire", "Staten Island")`, `r n_zip("inc_fire", "Staten Island")` ZIP codes). Brooklyn (`r rho("inc_fire", "Brooklyn")`), Manhattan (`r rho("inc_fire", "Manhattan")`), and Queens (`r rho("inc_fire", "Queens")`) show little or no relationship.
+A plausible reason is that older and more crowded housing in lower-income Bronx neighborhoods, and more false alarms or non-fire responses in those areas.
 
-# Body 3: Discussion Further
+```{r}
+#| label: fig-inc-fire
+#| fig-cap: "Median household income and fire incident rate (log scales)."
+#| fig-height: 7.5
 
-## findings
+relationship_plot(
+  "median_income", "fire_rate",
+  "Median household income (log scale)", "Fire incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_k), scale_y_log10(labels = lab_num)
+)
+```
 
-[what holds up, relationship of indicators across neighborhoods, how many uphold same patterns across all of nyc, in specific boroughs, etc] 
-[bronx specifically, its relation to indicators]
-[possible explanations: hypothesis, not findings]
+## Crashes and fire incidents
+
+ZIP codes with more crashes per resident also tend to have more fire incidents per resident (@fig-crash-fire). The citywide coefficient is `r rho("crash_fire", "NYC")` (`r strength("crash_fire", "NYC")`). It is strong in Staten Island (`r rho("crash_fire", "Staten Island")`), Manhattan (`r rho("crash_fire", "Manhattan")`), and the Bronx (`r rho("crash_fire", "Bronx")`), moderate in Brooklyn (`r rho("crash_fire", "Brooklyn")`), and weak in Queens (`r rho("crash_fire", "Queens")`). The Bronx is in the middle of the boroughs, not at either extreme.
+
+Queens has the lowest coefficient. One possibility is that Queens ZIP codes are similar to one another on both rates, which leaves little variation to rank. Crashes and fire incidents may also share causes such as density, traffic, and the amount of activity in a ZIP code that a resident-based rate does not capture.
+
+```{r}
+#| label: fig-crash-fire
+#| fig-cap: "Crash rate and fire incident rate (log scales)."
+#| fig-height: 7.5
+
+relationship_plot(
+  "crash_rate", "fire_rate",
+  "Crashes per 1,000 residents (log scale)", "Fire incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+## Crashes and 311 requests
+
+The association between crash rates and 311 request rates is moderate citywide ($\rho$ = `r rho("crash_311", "NYC")`, @fig-crash-311). The Bronx has the highest coefficient (`r rho("crash_311", "Bronx")`), followed by Manhattan (`r rho("crash_311", "Manhattan")`), while Brooklyn (`r rho("crash_311", "Brooklyn")`), Staten Island (`r rho("crash_311", "Staten Island")`), and Queens (`r rho("crash_311", "Queens")`) are weak.
+
+```{r}
+#| label: fig-crash-311
+#| fig-cap: "Crash rate and 311 request rate (log scales)."
+#| fig-height: 7.5
+
+relationship_plot(
+  "crash_rate", "complaint_rate",
+  "Crashes per 1,000 residents (log scale)", "311 requests per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+## Crashes and OEM incidents
+
+Crash rates and OEM incident rates are positively associated citywide ($\rho$ = `r rho("crash_ems", "NYC")`, `r strength("crash_ems", "NYC")`) and in every borough (@fig-crash-ems). The Bronx is among the strongest (`r rho("crash_ems", "Bronx")`), together with Manhattan (`r rho("crash_ems", "Manhattan")`) and Staten Island (`r rho("crash_ems", "Staten Island")`), while Brooklyn (`r rho("crash_ems", "Brooklyn")`) and Queens (`r rho("crash_ems", "Queens")`) are weak. ZIP codes with more serious crashes tend to be places where emergency responses are also more frequent, which fits the idea that both measure busy, dense areas, and some of the same events may also appear in both datasets.
+
+```{r}
+#| label: fig-crash-ems
+#| fig-cap: "Crash rate and OEM incident rate (log scales)."
+#| fig-height: 7.5
+
+relationship_plot(
+  "crash_rate", "ems_rate",
+  "Crashes per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+## Fire incidents and OEM incidents
+
+This is the strongest relationship in the report (@fig-fire-ems). The coefficient is `r rho("fire_ems", "NYC")` citywide (`r strength("fire_ems", "NYC")`), `r rho("fire_ems", "Non-Bronx")` outside the Bronx, and `r rho("fire_ems", "Bronx")` in the Bronx. Staten Island (`r rho("fire_ems", "Staten Island")`), Manhattan (`r rho("fire_ems", "Manhattan")`), and Brooklyn (`r rho("fire_ems", "Brooklyn")`) are also strong, and Queens is somewhat lower (`r rho("fire_ems", "Queens")`, `r strength("fire_ems", "Queens")`). That the relationship is similar with and without the Bronx shows it is not driven by the Bronx.
+Because both datasets record emergency responses, they may partly overlap, since OEM can respond to some of the same events as fire companies, so a high coefficient is expected and says less than the other relationships.
+
+```{r}
+#| label: fig-fire-ems
+#| fig-cap: "Fire incident rate and OEM incident rate (log scales)."
+#| fig-height: 7.5
+
+relationship_plot(
+  "fire_rate", "ems_rate",
+  "Fire incidents per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+## 311 requests and OEM incidents
+
+Citywide, 311 request rates and OEM incident rates have a `r strength("c311_ems", "NYC")` association ($\rho$ = `r rho("c311_ems", "NYC")`, @fig-311-ems), and the coefficient is `r rho("c311_ems", "Non-Bronx")` outside the Bronx. By borough the coefficients are `r rho_list("c311_ems")`, and the highest is in `r top_group("c311_ems")` (`r rho("c311_ems", top_group("c311_ems"))`). Compared with the other relationships, the link between reports to 311 and emergency activity is the least consistent.
+
+```{r}
+#| label: fig-311-ems
+#| fig-cap: "311 request rate and OEM incident rate (log scales)."
+#| fig-height: 7.5
+
+relationship_plot(
+  "complaint_rate", "ems_rate",
+  "311 requests per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+## Where the Bronx stands out
+
+@tbl-contrast counts, for each borough, how often its coefficient is stronger than the citywide one and how often its sign is opposite. Across the `r nrow(cmp)` relationships, the Bronx's coefficient is stronger than the citywide one in `r n_stronger[["Bronx"]]`, Staten Island's in `r n_stronger[["Staten Island"]]`, and Manhattan's in `r n_stronger[["Manhattan"]]`. The Bronx's clearest outlier is income and fire incidents (`r rho("inc_fire", "Bronx")` versus `r rho("inc_fire", "NYC")` citywide). Brooklyn (`r n_stronger[["Brooklyn"]]`) and Queens (`r n_stronger[["Queens"]]`) are rarely stronger than the city, so they most often show the opposite tendency to the Bronx. In `r n_consistent` of the `r nrow(cmp)` relationships, every borough has the same direction as the city; the exceptions are mostly the income relationships, where Brooklyn (income and 311) and Queens (income and fire) have a different sign from the city.
+
+```{r}
+#| label: tbl-contrast
+#| tbl-cap: "Number of the seven relationships in which each borough's coefficient is stronger than the citywide coefficient, or has the opposite sign."
+
+tibble(
+  Borough = boroughs,
+  `Stronger than NYC` = n_stronger,
+  `Opposite sign to NYC` = n_opposite
+) %>%
+  kable(align = "lrr")
+```
+
+# Discussion
+
+## Findings
+
+**What holds up.** The activity indicators (crashes, fire incidents, 311 requests, and OEM incidents) are positively associated with each other citywide, with fire and OEM incidents the most closely linked. In `r n_consistent` of the `r nrow(cmp)` relationships, every borough has the same direction as the city. Income is the exception: it is only weakly associated with 311 request rates, but strongly associated with fire incidents in the Bronx and Staten Island.
+
+**The Bronx.** The Bronx combines the lowest incomes with high counts of 311 requests, crashes, and fire incidents in its western ZIP codes. Its coefficients are stronger than the citywide ones in most relationships, and it has the clearest income-fire pattern. But Staten Island and Manhattan are often as strong, and Brooklyn and Queens are weaker, so the Bronx should be described as notable but not unique.
+
+**Possible explanations (hypotheses, not findings).** Older and more crowded housing may raise fire incidents and other emergency responses in lower-income ZIP codes. Dense, busy ZIP codes may generate more crashes, requests, and incidents at once. And 311 volumes depend on who chooses to report, which may explain the weak link to income.
 
 ## Limitations
 
-- [aggregation] [everything measured at zip-code level, associations cant be applied to indivudals] [zip boundaries are not perfect match for all datsets]
-- [time window] [many datsets cover different type, not fully synchronized] [geographic patterns can be mismatched]
-- [rate based on population] [population can mistate activity in business districts, commutors, visitors, etc]
-- [missing records] [some datasets have incomplete records/recordings]
-- [statistical limitations] [some data is limited] [nycacs caps median income to 250k, many 0 values sometimes] [etc etc idk what to add]
+- **Aggregation:** everything is measured at the ZIP-code level, so associations cannot be applied to individuals, and ZIP boundaries (ZCTA, modified ZCTA, and postal ZIP) do not match perfectly across datasets.
+- **Time windows:** the datasets cover different periods and are not synchronized. The analysis therefore compares geographic patterns, not events in the same period, and the 2016--2020 population may not reflect population change since.
+- **Denominators:** resident population misstates activity in business districts and in ZIP codes with many commuters or visitors, which inflates rates there.
+- **Missing records:** crashes and incidents without coordinates are excluded, and ZIP codes with no records in a dataset appear as missing, not zero.
+- **Statistical:** small borough samples (especially Staten Island), income top-coded at \$250,000, and many tests (`r nrow(cor_results)` coefficients), reported without a multiple-comparison adjustment, so significant results are exploratory. Spearman's coefficient measures monotonic association only.
+- **Crash rates:** rates are adjusted for residents, not traffic exposure, so they measure recorded crashes relative to the number of residents, not the likelihood of a crash.
 
-## future steps
 
-# Conclusion:
+## Future steps
+- Use building-level housing data (violations, building age, rental share) with the 311 requests.
+- Separate 311 request types and fire incident types, rather than totals.
+- Add ambulance dispatch data, with response times.
+- Add crash severity, traffic volume, and daytime population.
+- Match the time periods of all datasets.
+- Fit multivariable models, and look at Bronx community districts.
+
+# Conclusion: 
+Across NYC ZIP codes, crashes, fire incidents, 311 requests, and OEM incidents tend to rise and fall together, and the strongest link is between fire incidents and OEM incidents (citywide $\rho$ = `r rho("fire_ems", "NYC")`). Income is only weakly related to 311 request rates (`r rho("inc_311", "NYC")`) but is strongly negatively related to fire incident rates in the Bronx (`r rho("inc_fire", "Bronx")`). The Bronx stands out for several relationships, and its western ZIP codes combine low income with high counts of 311 requests, crashes, and fire incidents, which makes it a sensible priority for further investigation. These ZIP-level associations are a starting point and do not show cause.
 
 # Sources
+
+- Vehicular crashes (SIRTA): <https://data.cityofnewyork.us/Transportation/Serious-Injury-Response-Tracking-Analysis-Program-/xeqp-qz8h/about_data>
+- OEM emergency incidents: <https://data.cityofnewyork.us/Public-Safety/Emergency-Response-Incidents/pasr-j7fb/about_data>
+- 311 service requests: <https://data.cityofnewyork.us/Social-Services/311-Service-Requests-from-2020-to-Present/erm2-nwe9/about_data>
+- Fire incidents: <https://data.cityofnewyork.us/Public-Safety/Incidents-Responded-to-by-Fire-Companies/tm6d-hbzd/about_data>
+- MODZCTA map: <https://data.cityofnewyork.us/Health/Modified-Zip-Code-Tabulation-Areas-MODZCTA-Map/5fzm-kpwv>
+- American Community Survey 5-year estimates, 2016--2020 (tables B19013 and B01003): <https://www.census.gov/programs-surveys/acs>

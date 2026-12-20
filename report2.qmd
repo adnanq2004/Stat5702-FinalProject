@@ -1,6 +1,6 @@
 ---
 title: "Report: Neighborhood Conditions Across NYC ZIP Codes"
-author: ""
+author: "Adnan Quayyum"
 format:
   pdf:
     number-sections: true
@@ -257,14 +257,17 @@ relationship_plot <- function(x, y, xlab, ylab, xscale, yscale) {
 
 # Spearman correlations for every relationship, citywide and by borough.
 rel_pairs <- tribble(
-  ~key,         ~label,                ~x,               ~y,
-  "inc_311",    "Income vs. 311",      "median_income",  "complaint_rate",
-  "inc_fire",   "Income vs. fire",     "median_income",  "fire_rate",
-  "crash_fire", "Crashes vs. fire",    "crash_rate",     "fire_rate",
-  "crash_311",  "Crashes vs. 311",     "crash_rate",     "complaint_rate",
-  "crash_ems",  "Crashes vs. OEM",     "crash_rate",     "ems_rate",
-  "fire_ems",   "Fire vs. OEM",        "fire_rate",      "ems_rate",
-  "c311_ems",   "311 vs. OEM",         "complaint_rate", "ems_rate"
+  ~key,         ~label,                 ~phrase,                            ~x,               ~y,
+  "inc_311",    "Income vs. 311",       "income and 311 requests",          "median_income",  "complaint_rate",
+  "inc_fire",   "Income vs. fire",      "income and fire incidents",        "median_income",  "fire_rate",
+  "inc_crash",  "Income vs. crashes",   "income and crashes",               "median_income",  "crash_rate",
+  "inc_ems",    "Income vs. OEM",       "income and OEM incidents",         "median_income",  "ems_rate",
+  "crash_fire", "Crashes vs. fire",     "crashes and fire incidents",       "crash_rate",     "fire_rate",
+  "crash_311",  "Crashes vs. 311",      "crashes and 311 requests",         "crash_rate",     "complaint_rate",
+  "fire_311",   "Fire vs. 311",         "fire incidents and 311 requests",  "fire_rate",      "complaint_rate",
+  "c311_ems",   "311 vs. OEM",          "311 requests and OEM incidents",   "complaint_rate", "ems_rate",
+  "crash_ems",  "Crashes vs. OEM",      "crashes and OEM incidents",        "crash_rate",     "ems_rate",
+  "fire_ems",   "Fire vs. OEM",         "fire incidents and OEM incidents", "fire_rate",      "ems_rate"
 )
 geo_groups <- c("NYC", "Non-Bronx", boroughs)
 
@@ -290,6 +293,13 @@ strength <- function(k, g) {
   a <- abs(cor_results$rho[cor_results$key == k & cor_results$group == g])
   case_when(a < 0.1 ~ "negligible", a < 0.3 ~ "weak", a < 0.5 ~ "moderate", TRUE ~ "strong")
 }
+direction <- function(k, g) {
+  if (cor_results$rho[cor_results$key == k & cor_results$group == g] < 0) "negative" else "positive"
+}
+strongest_group <- function(k, groups = boroughs) {
+  r <- map_dbl(groups, \(g) cor_results$rho[cor_results$key == k & cor_results$group == g])
+  groups[which.max(abs(r))]
+}
 rho_list <- function(k, groups = boroughs) {
   paste0(groups, " ", map_chr(groups, \(g) rho(k, g)), collapse = ", ")
 }
@@ -300,12 +310,28 @@ top_group <- function(k, groups = boroughs) {
 
 # How each borough compares with the citywide coefficient.
 cmp <- cor_results %>%
-  select(label, group, rho) %>%
+  select(label, phrase, group, rho) %>%
   pivot_wider(names_from = group, values_from = rho)
 n_stronger <- map_int(boroughs, \(b) sum(abs(cmp[[b]]) > abs(cmp$NYC))) %>% set_names(boroughs)
 n_opposite <- map_int(boroughs, \(b) sum(sign(cmp[[b]]) != sign(cmp$NYC))) %>% set_names(boroughs)
 same_sign  <- sapply(boroughs, \(b) sign(cmp[[b]]) == sign(cmp$NYC))
 n_consistent <- sum(rowSums(same_sign) == length(boroughs))
+
+# Where the Bronx differs most from the city, and where a borough's sign differs.
+gap_i     <- which.max(abs(cmp$Bronx) - abs(cmp$NYC))
+bronx_gap <- list(phrase = cmp$phrase[gap_i],
+                  bronx = sprintf("%.2f", cmp$Bronx[gap_i]),
+                  nyc = sprintf("%.2f", cmp$NYC[gap_i]))
+exceptions <- map(seq_len(nrow(cmp)), \(i) {
+  b <- boroughs[sign(unlist(cmp[i, boroughs])) != sign(cmp$NYC[i])]
+  if (length(b)) paste0(cmp$phrase[i], " (", paste(b, collapse = ", "), ")") else NULL
+}) %>% compact() %>% unlist()
+exceptions_text <- if (length(exceptions)) paste(exceptions, collapse = "; ") else "none"
+
+# Strongest citywide relationship, and the range among the activity indicators.
+top_nyc  <- cor_results %>% filter(group == "NYC") %>% slice_max(abs(rho), n = 1)
+act_keys <- c("crash_fire", "crash_311", "fire_311", "c311_ems", "crash_ems", "fire_ems")
+act_vals <- cor_results$rho[cor_results$group == "NYC" & cor_results$key %in% act_keys]
 
 indicators <- c("median_income", "complaint_rate", "crash_rate", "ems_rate", "fire_rate")
 med <- function(col, g) {
@@ -316,18 +342,24 @@ med <- function(col, g) {
 
 # Introduction: Understanding neighborhood disparities
 
-[Introduction to narrative] New York City neighborhoods differ sharply in []. These differences are usually studied one at a time, but looking at several indicators together can show where they overlap and which areas may warrant a closer look from city agencies.
+New York City neighborhoods differ sharply in their socioeconomic conditions, transportation safety, and levels of reported service requests and emergency activity. These differences are usually studied one at a time, but looking at several indicators together can show where they overlap and which areas may warrant a closer look from city agencies.
 
-[Main questions report focuses on] []
+This report compares five ZIP-code-level indicators across New York City: median household income, 311 service requests, serious-injury vehicular crashes, emergency incidents handled by NYC Emergency Management (OEM), and fire incidents. It asks how these indicators vary across neighborhoods, how they relate to one another, and whether those relationships are especially pronounced in the Bronx. It is organized around four questions:
 
+1. **Distribution:** where is each indicator concentrated, and do the high-value areas overlap?
+2. **Socioeconomic conditions:** is household income associated with 311 request rates, fire incident rates, crash rates, or OEM incident rates?
+3. **Activity and safety:** do ZIP codes with more crashes, 311 requests, or fire incidents also have more of the others, and do they also have more OEM incidents?
+4. **Geographic inequality:** are these relationships consistent across NYC, or are they different in the Bronx?
+
+Together, these questions provide a broader view of how socioeconomic conditions and different forms of neighborhood activity intersect across the city. The analysis is exploratory: observed relationships identify geographic patterns and potential areas for further investigation, rather than establishing the causes of those patterns.
 
 ## Data
 
+- **311 service requests:** requests made to NYC 311 and assigned to a ZIP code from the incident address. 2022.
 - **Median household income and population:** ACS 5-year estimates for 2016-2020, using tables B19013 (median household income) and B01003 (total population).
 - **Vehicular collisions:** NYC Department of Transportation (DOT) serious-injury crash records collected through the SIRTA program. 2022-2024.
-- **Emergency response incidents:** NYC Emergency Management (NYCEM) records of emergency incidents.2017–2022.
+- **OEM Emergency incidents:** NYC Emergency Management (NYCEM) records of emergency incidents. 2017–2022.
 - **Fire Incidents:** Fire Department of New York City (FDNY) incidents reports. 2022-2024.
-- **311 service requests:** requests made to NYC 311 and assigned to a ZIP code from the incident address. 2022.
 
 All datasets were standardized to a common set of modified ZIP Code Tabulation Areas (ZCTAs) to support geographic comparisons. Records containing geographic coordinates were assigned to the corresponding ZIP-code area through spatial matching, while datasets containing ZIP-code identifiers were standardized using their reported ZIP codes. Records that could not be reliably assigned to an analyzed area were excluded.
 
@@ -498,15 +530,19 @@ cor_results %>%
   kable(col.names = c("Relationship", geo_groups), align = "lrrrrrrr")
 ```
 
-## Income and 311 requests
+The relationships are presented in three groups. First, **income is compared with each activity indicator**, to see whether neighborhood income explains any of the differences in activity. Second, **the activity indicators are compared with one another**, to see whether the same ZIP codes are busy on several measures. Third, **each activity indicator is compared with OEM incidents**, the closest measure here to overall demand for emergency response, from the weakest relationship to the strongest.
+
+## Income and neighborhood activity
+
+### Income and 311 requests
 
 Higher-income ZIP codes tend to have slightly lower 311 request rates, but the association is weak citywide ($\rho$ = `r rho("inc_311", "NYC")`, @fig-inc-311). The Bronx is almost identical to the city as a whole (`r rho("inc_311", "Bronx")`). Manhattan (`r rho("inc_311", "Manhattan")`) and Staten Island (`r rho("inc_311", "Staten Island")`) are moderately negative, Queens is close to zero (`r rho("inc_311", "Queens")`), and Brooklyn is the only borough with a positive sign (`r rho("inc_311", "Brooklyn")`). Staten Island's coefficient rests on only `r n_zip("inc_311", "Staten Island")` ZIP codes.
-A weak relationship means income carries little weight in explaining differences in 311 rates. A plausible reason is that []
+A weak relationship means income carries little weight in explaining differences in 311 rates. A plausible reason is that the total combines very different kinds of requests, so differences in the problems residents report may cancel out when added together. Another is that people differ in how likely they are to report a given problem, which can offset differences in actual conditions. The data cannot separate these explanations, since requests are not broken out by type.
 
 ```{r}
 #| label: fig-inc-311
 #| fig-cap: "Median household income and 311 request rate (log scales)."
-#| fig-height: 7.5
+#| fig-height: 7
 
 relationship_plot(
   "median_income", "complaint_rate",
@@ -515,15 +551,15 @@ relationship_plot(
 )
 ```
 
-## Income and fire incidents
+### Income and fire incidents
 
 Citywide, higher income is weakly associated with fewer fire incidents per resident ($\rho$ = `r rho("inc_fire", "NYC")`, @fig-inc-fire). The Bronx stands out: its coefficient is `r rho("inc_fire", "Bronx")`, a strong negative association, so within the Bronx the lowest-income ZIP codes have markedly more fire incidents per resident. Staten Island is similarly strong (`r rho("inc_fire", "Staten Island")`, `r n_zip("inc_fire", "Staten Island")` ZIP codes). Brooklyn (`r rho("inc_fire", "Brooklyn")`), Manhattan (`r rho("inc_fire", "Manhattan")`), and Queens (`r rho("inc_fire", "Queens")`) show little or no relationship.
-A plausible reason is that older and more crowded housing in lower-income Bronx neighborhoods, and more false alarms or non-fire responses in those areas.
+A plausible reason is that there are older, more crowded, or poorly maintained housing in lower-income Bronx neighborhoods, which can raise the chance of an actual fire. Also FDNY incident reports can include medical responses and false alarms, so differences in health and access to care may contribute as well.
 
 ```{r}
 #| label: fig-inc-fire
 #| fig-cap: "Median household income and fire incident rate (log scales)."
-#| fig-height: 7.5
+#| fig-height: 7
 
 relationship_plot(
   "median_income", "fire_rate",
@@ -532,7 +568,42 @@ relationship_plot(
 )
 ```
 
-## Crashes and fire incidents
+### Income and crashes
+
+Citywide, median income and the crash rate are essentially unrelated ($\rho$ = `r rho("inc_crash", "NYC")`, @fig-inc-crash). The pattern differs by borough. Staten Island has a strong negative coefficient (`r rho("inc_crash", "Staten Island")`, based on only `r n_zip("inc_crash", "Staten Island")` ZIP codes) and the Bronx a moderate negative one (`r rho("inc_crash", "Bronx")`), while Brooklyn (`r rho("inc_crash", "Brooklyn")`), Manhattan (`r rho("inc_crash", "Manhattan")`), and Queens (`r rho("inc_crash", "Queens")`) are weak or negligible. The Bronx is the strongest of the four larger boroughs, but even there the association is only moderate.
+
+```{r}
+#| label: fig-inc-crash
+#| fig-cap: "Median household income and crash rate (log scales)."
+#| fig-height: 7
+
+relationship_plot(
+  "median_income", "crash_rate",
+  "Median household income (log scale)", "Crashes per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_k), scale_y_log10(labels = lab_num)
+)
+```
+
+### Income and OEM incidents
+
+Citywide, median income and the OEM incident rate are essentially unrelated ($\rho$ = `r rho("inc_ems", "NYC")`, @fig-inc-ems), but this hides opposite patterns in the boroughs. The coefficient is negative in Staten Island (`r rho("inc_ems", "Staten Island")`), the Bronx (`r rho("inc_ems", "Bronx")`), and Queens (`r rho("inc_ems", "Queens")`), and positive in Manhattan (`r rho("inc_ems", "Manhattan")`) and Brooklyn (`r rho("inc_ems", "Brooklyn")`). 
+The near-zero citywide value may therefore partly reflect opposing relationships canceling out. The Bronx is the strongest of the four larger boroughs, with Staten Island slightly stronger on only `r n_zip("inc_ems", "Staten Island")` ZIP codes. Manhattan's positive coefficient may reflect high-income business districts that also have high OEM rates.
+
+```{r}
+#| label: fig-inc-ems
+#| fig-cap: "Median household income and OEM incident rate (log scales)."
+#| fig-height: 7
+
+relationship_plot(
+  "median_income", "ems_rate",
+  "Median household income (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_k), scale_y_log10(labels = lab_num)
+)
+```
+
+## Activity indicators with each other
+
+### Crashes and fire incidents
 
 ZIP codes with more crashes per resident also tend to have more fire incidents per resident (@fig-crash-fire). The citywide coefficient is `r rho("crash_fire", "NYC")` (`r strength("crash_fire", "NYC")`). It is strong in Staten Island (`r rho("crash_fire", "Staten Island")`), Manhattan (`r rho("crash_fire", "Manhattan")`), and the Bronx (`r rho("crash_fire", "Bronx")`), moderate in Brooklyn (`r rho("crash_fire", "Brooklyn")`), and weak in Queens (`r rho("crash_fire", "Queens")`). The Bronx is in the middle of the boroughs, not at either extreme.
 
@@ -541,7 +612,7 @@ Queens has the lowest coefficient. One possibility is that Queens ZIP codes are 
 ```{r}
 #| label: fig-crash-fire
 #| fig-cap: "Crash rate and fire incident rate (log scales)."
-#| fig-height: 7.5
+#| fig-height: 7
 
 relationship_plot(
   "crash_rate", "fire_rate",
@@ -550,14 +621,14 @@ relationship_plot(
 )
 ```
 
-## Crashes and 311 requests
+### Crashes and 311 requests
 
 The association between crash rates and 311 request rates is moderate citywide ($\rho$ = `r rho("crash_311", "NYC")`, @fig-crash-311). The Bronx has the highest coefficient (`r rho("crash_311", "Bronx")`), followed by Manhattan (`r rho("crash_311", "Manhattan")`), while Brooklyn (`r rho("crash_311", "Brooklyn")`), Staten Island (`r rho("crash_311", "Staten Island")`), and Queens (`r rho("crash_311", "Queens")`) are weak.
 
 ```{r}
 #| label: fig-crash-311
 #| fig-cap: "Crash rate and 311 request rate (log scales)."
-#| fig-height: 7.5
+#| fig-height: 7
 
 relationship_plot(
   "crash_rate", "complaint_rate",
@@ -566,47 +637,32 @@ relationship_plot(
 )
 ```
 
-## Crashes and OEM incidents
+### Fire incidents and 311 requests
 
-Crash rates and OEM incident rates are positively associated citywide ($\rho$ = `r rho("crash_ems", "NYC")`, `r strength("crash_ems", "NYC")`) and in every borough (@fig-crash-ems). The Bronx is among the strongest (`r rho("crash_ems", "Bronx")`), together with Manhattan (`r rho("crash_ems", "Manhattan")`) and Staten Island (`r rho("crash_ems", "Staten Island")`), while Brooklyn (`r rho("crash_ems", "Brooklyn")`) and Queens (`r rho("crash_ems", "Queens")`) are weak. ZIP codes with more serious crashes tend to be places where emergency responses are also more frequent, which fits the idea that both measure busy, dense areas, and some of the same events may also appear in both datasets.
+Fire incident rates and 311 request rates have a moderate positive association citywide ($\rho$ = `r rho("fire_311", "NYC")`, @fig-fire-311), just under the 0.5 cutoff for a strong association. The association is moderate in Manhattan (`r rho("fire_311", "Manhattan")`), Brooklyn (`r rho("fire_311", "Brooklyn")`), and Staten Island (`r rho("fire_311", "Staten Island")`), but weak in the Bronx (`r rho("fire_311", "Bronx")`), where only Queens (`r rho("fire_311", "Queens")`) is lower. 
 
 ```{r}
-#| label: fig-crash-ems
-#| fig-cap: "Crash rate and OEM incident rate (log scales)."
-#| fig-height: 7.5
+#| label: fig-fire-311
+#| fig-cap: "Fire incident rate and 311 request rate (log scales)."
+#| fig-height: 7
 
 relationship_plot(
-  "crash_rate", "ems_rate",
-  "Crashes per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  "fire_rate", "complaint_rate",
+  "Fire incidents per 1,000 residents (log scale)", "311 requests per 1,000 residents (log scale)",
   scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
 )
 ```
 
-## Fire incidents and OEM incidents
+## Activity and OEM incidents
 
-This is the strongest relationship in the report (@fig-fire-ems). The coefficient is `r rho("fire_ems", "NYC")` citywide (`r strength("fire_ems", "NYC")`), `r rho("fire_ems", "Non-Bronx")` outside the Bronx, and `r rho("fire_ems", "Bronx")` in the Bronx. Staten Island (`r rho("fire_ems", "Staten Island")`), Manhattan (`r rho("fire_ems", "Manhattan")`), and Brooklyn (`r rho("fire_ems", "Brooklyn")`) are also strong, and Queens is somewhat lower (`r rho("fire_ems", "Queens")`, `r strength("fire_ems", "Queens")`). That the relationship is similar with and without the Bronx shows it is not driven by the Bronx.
-Because both datasets record emergency responses, they may partly overlap, since OEM can respond to some of the same events as fire companies, so a high coefficient is expected and says less than the other relationships.
-
-```{r}
-#| label: fig-fire-ems
-#| fig-cap: "Fire incident rate and OEM incident rate (log scales)."
-#| fig-height: 7.5
-
-relationship_plot(
-  "fire_rate", "ems_rate",
-  "Fire incidents per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
-  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
-)
-```
-
-## 311 requests and OEM incidents
+### 311 requests and OEM incidents
 
 Citywide, 311 request rates and OEM incident rates have a `r strength("c311_ems", "NYC")` association ($\rho$ = `r rho("c311_ems", "NYC")`, @fig-311-ems), and the coefficient is `r rho("c311_ems", "Non-Bronx")` outside the Bronx. By borough the coefficients are `r rho_list("c311_ems")`, and the highest is in `r top_group("c311_ems")` (`r rho("c311_ems", top_group("c311_ems"))`). Compared with the other relationships, the link between reports to 311 and emergency activity is the least consistent.
 
 ```{r}
 #| label: fig-311-ems
 #| fig-cap: "311 request rate and OEM incident rate (log scales)."
-#| fig-height: 7.5
+#| fig-height: 7
 
 relationship_plot(
   "complaint_rate", "ems_rate",
@@ -615,13 +671,46 @@ relationship_plot(
 )
 ```
 
+### Crashes and OEM incidents
+
+Crash rates and OEM incident rates are positively associated citywide ($\rho$ = `r rho("crash_ems", "NYC")`, `r strength("crash_ems", "NYC")`) and in every borough (@fig-crash-ems). The Bronx is among the strongest (`r rho("crash_ems", "Bronx")`), together with Manhattan (`r rho("crash_ems", "Manhattan")`) and Staten Island (`r rho("crash_ems", "Staten Island")`), while Brooklyn (`r rho("crash_ems", "Brooklyn")`) and Queens (`r rho("crash_ems", "Queens")`) are weak. ZIP codes with more serious crashes tend to be places where emergency responses are also more frequent, which fits the idea that both measure busy, dense areas, and some of the same events may also appear in both datasets.
+
+```{r}
+#| label: fig-crash-ems
+#| fig-cap: "Crash rate and OEM incident rate (log scales)."
+#| fig-height: 7
+
+relationship_plot(
+  "crash_rate", "ems_rate",
+  "Crashes per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
+### Fire incidents and OEM incidents
+
+This is the strongest relationship in the report (@fig-fire-ems). The coefficient is `r rho("fire_ems", "NYC")` citywide (`r strength("fire_ems", "NYC")`), `r rho("fire_ems", "Non-Bronx")` outside the Bronx, and `r rho("fire_ems", "Bronx")` in the Bronx. Staten Island (`r rho("fire_ems", "Staten Island")`), Manhattan (`r rho("fire_ems", "Manhattan")`), and Brooklyn (`r rho("fire_ems", "Brooklyn")`) are also strong, and Queens is somewhat lower (`r rho("fire_ems", "Queens")`, `r strength("fire_ems", "Queens")`). That the relationship is similar with and without the Bronx shows it is not driven by the Bronx.
+Because both datasets record emergency responses, they may partly overlap, since OEM can respond to some of the same events as fire companies, so a high coefficient is expected and says less than the other relationships.
+
+```{r}
+#| label: fig-fire-ems
+#| fig-cap: "Fire incident rate and OEM incident rate (log scales)."
+#| fig-height: 7
+
+relationship_plot(
+  "fire_rate", "ems_rate",
+  "Fire incidents per 1,000 residents (log scale)", "OEM incidents per 1,000 residents (log scale)",
+  scale_x_log10(labels = lab_num), scale_y_log10(labels = lab_num)
+)
+```
+
 ## Where the Bronx stands out
 
-@tbl-contrast counts, for each borough, how often its coefficient is stronger than the citywide one and how often its sign is opposite. Across the `r nrow(cmp)` relationships, the Bronx's coefficient is stronger than the citywide one in `r n_stronger[["Bronx"]]`, Staten Island's in `r n_stronger[["Staten Island"]]`, and Manhattan's in `r n_stronger[["Manhattan"]]`. The Bronx's clearest outlier is income and fire incidents (`r rho("inc_fire", "Bronx")` versus `r rho("inc_fire", "NYC")` citywide). Brooklyn (`r n_stronger[["Brooklyn"]]`) and Queens (`r n_stronger[["Queens"]]`) are rarely stronger than the city, so they most often show the opposite tendency to the Bronx. In `r n_consistent` of the `r nrow(cmp)` relationships, every borough has the same direction as the city; the exceptions are mostly the income relationships, where Brooklyn (income and 311) and Queens (income and fire) have a different sign from the city.
+@tbl-contrast counts, for each borough, how often its coefficient is stronger than the citywide one and how often its sign is opposite. Across the `r nrow(cmp)` relationships, the Bronx's coefficient is stronger than the citywide one in `r n_stronger[["Bronx"]]`, Staten Island's in `r n_stronger[["Staten Island"]]`, and Manhattan's in `r n_stronger[["Manhattan"]]`, compared with `r n_stronger[["Brooklyn"]]` for Brooklyn and `r n_stronger[["Queens"]]` for Queens. The Bronx differs most from the city for `r bronx_gap$phrase` (`r bronx_gap$bronx` versus `r bronx_gap$nyc` citywide). In `r n_consistent` of the `r nrow(cmp)` relationships, every borough has the same direction as the city. The exceptions, with the boroughs whose sign differs, are: `r exceptions_text`.
 
 ```{r}
 #| label: tbl-contrast
-#| tbl-cap: "Number of the seven relationships in which each borough's coefficient is stronger than the citywide coefficient, or has the opposite sign."
+#| tbl-cap: "Number of relationships in which each borough's coefficient is stronger than the citywide coefficient, or has the opposite sign."
 
 tibble(
   Borough = boroughs,

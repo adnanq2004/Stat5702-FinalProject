@@ -31,11 +31,11 @@ clean_zip <- function(x) {
 
 ```{r}
 
-housing_complaints <- read_csv("Housing_Mantenance_Complaints.csv")
 vehicular_sirta <- read_csv("SIRTA.csv")
 ems_response <- read_csv("Emergency_Response_Incidents.csv")
 nyc_map <- read_sf("Zip_Code_Map/map.shp")
-bus_lanes <- read_csv("Bus_Lanes - Local Streets.csv")
+fire_incidents <-read_csv("fire_incidents.csv")
+three11_complaints <- read_csv("311_complaints.csv")
 
 ```
 
@@ -150,79 +150,21 @@ sirta_joined <- st_join(
   join = st_within
 )
 
-```
-
-```{r}
-
-lion_zips <- read_sf(
-  dsn = "lion/lion.gdb",
-  query = "SELECT SegmentID, LZip, RZip, TrafDir FROM lion",
-  quiet = TRUE
-) %>%
-  st_drop_geometry() %>%
+complaint_types <- three11_complaints %>%
   mutate(
-    SegmentID = str_pad(
-      as.character(SegmentID),
-      7,
-      pad = "0"
-    ),
-    LZip = na_if(trimws(as.character(LZip)), ""),
-    RZip = na_if(trimws(as.character(RZip)), ""),
-    TrafDir = as.character(TrafDir)
+    zip_data = clean_zip(`Incident Zip`),
+    problem_type = `Problem (formerly Complaint Type)`
   ) %>%
-  group_by(SegmentID) %>%
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data, problem_type) %>%
   summarise(
-    LZip = first(na.omit(LZip), default = NA_character_),
-    RZip = first(na.omit(RZip), default = NA_character_),
-    lion_TrafDir = first(
-      na.omit(TrafDir),
-      default = NA_character_
-    ),
+    complaint_count = n(),
     .groups = "drop"
   )
 
-bus_lane_zip <- bus_lanes %>%
-  mutate(
-    SegmentID = str_pad(
-      as.character(SegmentID),
-      7,
-      pad = "0"
-    ),
-    Shape_Leng = as.numeric(Shape_Leng)
-  ) %>%
-  left_join(lion_zips, by = "SegmentID") %>%
-  select(SegmentID, Shape_Leng, LZip, RZip) %>%
-  pivot_longer(
-    cols = c(LZip, RZip),
-    names_to = "side",
-    values_to = "zip_code"
-  ) %>%
-  filter(!is.na(zip_code)) %>%
-  group_by(SegmentID) %>%
-  mutate(
-    number_of_zips = n_distinct(zip_code)
-  ) %>%
-  distinct(SegmentID, zip_code, .keep_all = TRUE) %>%
-  mutate(
-    allocated_length = Shape_Leng / number_of_zips,
-    allocated_segments = 1 / number_of_zips
-  ) %>%
-  ungroup()
-
 ```
 
 ```{r}
-
-housing_summary <- housing_complaints %>%
-  mutate(
-    r_date = as.Date(`Received Date`, format = "%m/%d/%Y"),
-    zip_data = clean_zip(`Post Code`)
-  ) %>%
-  filter(!is.na(zip_data), zip_data!="") %>%
-  group_by(zip_data) %>%
-  summarise(
-    housing_complaints = n()
-  )
 
 income_summary <- ny_acs %>%
   mutate(
@@ -259,15 +201,70 @@ sirta_summary <- sirta_joined %>%
     crashes = n(),
     .groups = "drop"
   )
-
-bus_lane_zip_summary <- bus_lane_zip %>%
-  group_by(zip_code) %>%
+  
+complaint_summary <- complaint_types %>%
+  group_by(zip_data) %>%
   summarise(
-    bus_lane_segments = sum(allocated_segments, na.rm = TRUE),
-    bus_lane_length = sum(allocated_length, na.rm = TRUE),
+    unique_problem_types = n_distinct(problem_type),
+    complaint_total = sum(complaint_count),
     .groups = "drop"
+  )
+
+fire_summary <- fire_incidents %>%
+  mutate(
+    zip_data = clean_zip(ZIP_CODE)
   ) %>%
-  rename(zip_data = zip_code)
+  filter(!is.na(zip_data), zip_data!="") %>%
+  group_by(zip_data) %>%
+  summarise(
+    fire_incidents = n()
+  )
+```
+
+```{r}
+
+transportation_types <- c(
+  "Traffic Signal Condition",
+  "Street Condition",
+  "Illegal Parking",
+  "Blocked Bike Lane"
+)
+transportation_summary <- complaint_types %>%
+  filter(problem_type %in% transportation_types) %>%
+  group_by(zip_data) %>%
+  summarise(
+    transportation_complaints = sum(complaint_count),
+    .groups = "drop"
+  )
+
+fire_related_types <- c(
+  "Electrical",
+  "Gas",
+  "Fire Alarm",
+  "Heat/Hot Water",
+  "Water Leak"
+)
+fire_related_summary <- complaint_types %>%
+  filter(problem_type %in% fire_related_types) %>%
+  group_by(zip_data) %>%
+  summarise(
+    fire_realted_complaints = sum(complaint_count),
+    .groups = "drop"
+  )
+
+socioeconomic_types <- c(
+  "Traffic Signal Condition",
+  "Street Condition",
+  "Illegal Parking",
+  "Blocked Bike Lane"
+)
+socioeconomic_summary <- complaint_types %>%
+  filter(problem_type %in% socioeconomic_types) %>%
+  group_by(zip_data) %>%
+  summarise(
+    socioeconomic_complaints = sum(complaint_count),
+    .groups = "drop"
+  )
 
 ```
 
@@ -278,12 +275,12 @@ combined_data <- nyc_map_with_boro %>%
   mutate(zip_data = clean_zip(modzcta)) %>%
   select(zip_data, borough) %>%
   distinct() %>%
-  full_join(housing_summary, by = "zip_data") %>%
   full_join(income_summary, by = "zip_data") %>%
   full_join(sirta_summary, by = "zip_data") %>%
   full_join(ems_summary, by = "zip_data") %>%
-  full_join(bus_lane_zip_summary, by = "zip_data") %>%
   full_join(population_summary, by = "zip_data") %>%
+  full_join(complaint_summary, by = "zip_data") %>%
+  full_join(fire_summary, by = "zip_data") %>%
   arrange(zip_data)
 
 map_data <- nyc_map_with_boro %>%
@@ -296,33 +293,15 @@ borough_borders <- nyc_map_with_boro %>%
 
 combined_data <- combined_data %>%
   mutate(
-    complaint_rate = housing_complaints / population * 1000,
     crash_rate = crashes / population * 1000,
     ems_rate = ems_incidents / population * 1000,
-    bus_lane_segments = replace_na(bus_lane_segments, 0),
-    bus_lane_length = replace_na(bus_lane_length, 0),
-    bus_lane_rate = bus_lane_length / population * 1000,
+    fire_rate = fire_incidents / population * 1000,
+    complaint_rate = complaint_total / population * 1000
   )
 
 ```
 
 ```{r}
-
-ggplot(map_data) +
-  geom_sf(aes(fill = housing_complaints), color = "white", linewidth = 0.1) +
-  scale_fill_viridis_c(option = "plasma", name = "housing complaints") +
-  geom_sf(
-    data = borough_borders,
-    fill = NA,
-    color = "black",
-    linewidth = 0.5
-  ) +
-  labs(
-    title = "Housing Complaints by ZIP Code",
-    subtitle = "New York City",
-    caption = "Grey areas indicate missing data."
-  ) +
-  theme_minimal()
 
 ggplot(map_data) +
   geom_sf(aes(fill = median_income), color = "white", linewidth = 0.1) +
@@ -372,6 +351,125 @@ ggplot(map_data) +
   ) +
   theme_minimal()
 
+ggplot(filter(map_data, zip_data != 10466)) +
+  geom_sf(aes(fill = complaint_total), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "total 311 complaints") +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  labs(
+    title = "311 Complaints by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+
+ggplot(map_data) +
+  geom_sf(aes(fill = fire_incidents), color = "white", linewidth = 0.1) +
+  scale_fill_viridis_c(option = "plasma", name = "total fire incidents") +
+  geom_sf(
+    data = borough_borders,
+    fill = NA,
+    color = "black",
+    linewidth = 0.5
+  ) +
+  labs(
+    title = "Fire Incidents by ZIP Code",
+    subtitle = "New York City",
+    caption = "Grey areas indicate missing data."
+  ) +
+  theme_minimal()
+
+```
+
+```{r}
+
+ggplot(combined_data, aes(x = fire_rate, y = ems_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Fire Incidents and EMS Activity",
+    x = "Fire Incident Rate (per 1000)",
+    y = "EMS Incident Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$fire_rate,
+  combined_data$ems_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+combined_data_exclusive <- combined_data %>%
+  semi_join(
+    nyc_map_with_boro %>%
+      filter(borough != "Bronx") %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  )
+
+ggplot(combined_data_exclusive, aes(x = fire_rate, y = ems_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Fire Incidents and EMS Activity",
+    x = "Fire Incident Rate (per 1000)",
+    y = "EMS Incident Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data_exclusive$fire_rate,
+  combined_data_exclusive$ems_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for non-bronx: ", rho_val)))
+
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = fire_rate, y = ems_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Fire Incidents and EMS Activity"),
+      x = "Fire Incident Rate (per 1000)",
+      y = "EMS Incident Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$fire_rate,
+    combined_data_boro$ems_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
 ```
 
 ```{r}
@@ -380,8 +478,8 @@ ggplot(combined_data, aes(x = complaint_rate, y = ems_rate)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
-    title = "Relationship Between Housing Complaints and EMS Activity",
-    x = "Housing Complaints Rate (per 1000)",
+    title = "Relationship Between 311 Complaints and EMS Activity",
+    x = "311 Complaints Rate (per 1000)",
     y = "EMS Incident Rate (per 1000)"
   ) +
   scale_y_continuous(labels = scales::label_number()) + 
@@ -397,6 +495,36 @@ corre <- cor.test(
 rho_val <- corre$estimate[[1]]
 suppressMessages(print(paste("for nyc: ", rho_val)))
 
+combined_data_exclusive <- combined_data %>%
+  semi_join(
+    nyc_map_with_boro %>%
+      filter(borough != "Bronx") %>%
+      st_drop_geometry() %>%
+      distinct(modzcta),
+    by = c("zip_data" = "modzcta")
+  )
+
+ggplot(combined_data_exclusive, aes(x = complaint_rate, y = ems_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between 311 Complaints and EMS Activity",
+    x = "311 Complaints Rate (per 1000)",
+    y = "EMS Incident Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data_exclusive$complaint_rate,
+  combined_data_exclusive$ems_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for non-bronx: ", rho_val)))
+
 
 for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
   combined_data_boro <- combined_data %>%
@@ -407,19 +535,19 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
         distinct(modzcta),
       by = c("zip_data" = "modzcta"))
   
-  pb <- ggplot(combined_data_boro, aes(x = complaint_rate, y = ems_rate)) +
+  pb <- ggplot(combined_data_boro, aes(x = fire_rate, y = ems_rate)) +
     geom_point(size = 3, alpha = 0.7) +
     geom_smooth(method = "lm", se = TRUE) +
     labs(
-      title = paste(b,": Housing Complaints and EMS Activity"),
-      x = "Housing Complaints Rate (per 1000)",
+      title = paste(b,": Fire Incidents and EMS Activity"),
+      x = "Fire Incident Rate (per 1000)",
       y = "EMS Incident Rate (per 1000)"
     ) +
     scale_y_continuous(labels = scales::label_number()) + 
     scale_x_continuous(labels = scales::label_number()) +
     theme_minimal()
   pc <- cor.test(
-    combined_data_boro$complaint_rate,
+    combined_data_boro$fire_rate,
     combined_data_boro$ems_rate,
     method = "spearman",
     exact = FALSE
@@ -490,19 +618,189 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
 
 ```{r}
 
+ggplot(combined_data, aes(x = crash_rate, y = fire_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Crash Counts and Fire Incidents",
+    x = "Crash Rate (per 1000)",
+    y = "Fire Incident Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$crash_rate,
+  combined_data$fire_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = crash_rate, y = fire_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Crash Counts and Fire Incidents"),
+      x = "Crash Rate (per 1000)",
+      y = "Fire Incident Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$crash_rate,
+    combined_data_boro$fire_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
+```
+
+```{r}
+
 ggplot(combined_data, aes(x = median_income, y = complaint_rate)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
-    title = "Relationship Between Household Income and Housing Complaints",
+    title = "Relationship Between Household Income and 311 Complaints",
     x = "Household Income",
-    y = "Housing Complaints Rate (per 1000)"
+    y = "311 Complaints Rate (per 1000)"
   ) +
   scale_y_continuous(labels = scales::label_number()) + 
   scale_x_continuous(labels = scales::label_number()) +
   theme_minimal()
 corre <- cor.test(
   combined_data$median_income,
+  combined_data$complaint_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = median_income, y = complaint_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Household Income and 311 Complaints"),
+      x = "Household Income",
+      y = "311 Complaints Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$median_income,
+    combined_data_boro$complaint_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
+```
+
+
+```{r}
+
+ggplot(combined_data, aes(x = median_income, y = fire_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Household Income and Fire Rate",
+    x = "Household Income",
+    y = "Fire Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$median_income,
+  combined_data$fire_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = median_income, y = fire_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Household Income and Fire Rate"),
+      x = "Household Income",
+      y = "Fire Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$median_income,
+    combined_data_boro$fire_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
+```
+
+```{r}
+
+ggplot(combined_data, aes(x = crash_rate, y = complaint_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Crash Counts and 311 complaint",
+    x = "Crash Rate (per 1000)",
+    y = "311 complaint rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$crash_rate,
   combined_data$complaint_rate,
   method = "spearman",
   exact = FALSE
@@ -521,19 +819,19 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
         distinct(modzcta),
       by = c("zip_data" = "modzcta"))
   
-  pb <- ggplot(combined_data_boro, aes(x = median_income, y = complaint_rate)) +
+  pb <- ggplot(combined_data_boro, aes(x = crash_rate, y = complaint_rate)) +
     geom_point(size = 3, alpha = 0.7) +
     geom_smooth(method = "lm", se = TRUE) +
     labs(
-      title = paste(b,": Household Income and Housing Complaints"),
-      x = "Household Income",
-      y = "Housing Complaints Rate (per 1000)"
+      title = paste(b,": Crash Counts and 311 complaint"),
+      x = "Crash Rate (per 1000)",
+      y = "311 complaint Rate (per 1000)"
     ) +
     scale_y_continuous(labels = scales::label_number()) + 
     scale_x_continuous(labels = scales::label_number()) +
     theme_minimal()
   pc <- cor.test(
-    combined_data_boro$median_income,
+    combined_data_boro$crash_rate,
     combined_data_boro$complaint_rate,
     method = "spearman",
     exact = FALSE
@@ -545,22 +843,133 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
 
 ```
 
+
 ```{r}
 
-ggplot(combined_data, aes(x = bus_lane_rate, y = crash_rate)) +
+ggplot(combined_data, aes(x = median_income, y = crash_rate)) +
   geom_point(size = 3, alpha = 0.7) +
   geom_smooth(method = "lm", se = TRUE) +
   labs(
-    title = "Relationship Between Bus Lane and Crash Count",
-    x = "Bus Lane Rate (per 1000)",
-    y = "Crash Rate (per 1000)"
+    title = "Relationship Between Household Income and crash rate",
+    x = "Household Income",
+    y = "crash Rate (per 1000)"
   ) +
   scale_y_continuous(labels = scales::label_number()) + 
   scale_x_continuous(labels = scales::label_number()) +
   theme_minimal()
 corre <- cor.test(
-  combined_data$bus_lane_rate,
+  combined_data$median_income,
   combined_data$crash_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = median_income, y = crash_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Household Income and crash rate"),
+      x = "Household Income",
+      y = "crash Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$median_income,
+    combined_data_boro$crash_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
+```
+
+```{r}
+ggplot(combined_data, aes(x = median_income, y = ems_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between Household Income and ems rate",
+    x = "Household Income",
+    y = "ems Rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$median_income,
+  combined_data$ems_rate,
+  method = "spearman",
+  exact = FALSE
+)
+
+rho_val <- corre$estimate[[1]]
+suppressMessages(print(paste("for nyc: ", rho_val)))
+
+for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")) {
+  combined_data_boro <- combined_data %>%
+    semi_join(
+      nyc_map_with_boro %>%
+        filter(borough == b) %>%
+        st_drop_geometry() %>%
+        distinct(modzcta),
+      by = c("zip_data" = "modzcta"))
+  
+  pb <- ggplot(combined_data_boro, aes(x = median_income, y = crash_rate)) +
+    geom_point(size = 3, alpha = 0.7) +
+    geom_smooth(method = "lm", se = TRUE) +
+    labs(
+      title = paste(b,": Household Income and ems rate"),
+      x = "Household Income",
+      y = "ems Rate (per 1000)"
+    ) +
+    scale_y_continuous(labels = scales::label_number()) + 
+    scale_x_continuous(labels = scales::label_number()) +
+    theme_minimal()
+  pc <- cor.test(
+    combined_data_boro$median_income,
+    combined_data_boro$ems_rate,
+    method = "spearman",
+    exact = FALSE
+  )
+  rho_val <- pc$estimate[[1]]
+  suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
+  suppressMessages(print(pb))
+}
+
+```
+
+```{r}
+ggplot(combined_data, aes(x = fire_rate, y = complaint_rate)) +
+  geom_point(size = 3, alpha = 0.7) +
+  geom_smooth(method = "lm", se = TRUE) +
+  labs(
+    title = "Relationship Between fire rate and 311 complaint",
+    x = "fire Rate (per 1000)",
+    y = "311 complaint rate (per 1000)"
+  ) +
+  scale_y_continuous(labels = scales::label_number()) + 
+  scale_x_continuous(labels = scales::label_number()) +
+  theme_minimal()
+corre <- cor.test(
+  combined_data$fire_rate,
+  combined_data$complaint_rate,
   method = "spearman",
   exact = FALSE
 )
@@ -578,20 +987,20 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
         distinct(modzcta),
       by = c("zip_data" = "modzcta"))
   
-  pb <- ggplot(combined_data_boro, aes(x = bus_lane_rate, y = crash_rate)) +
+  pb <- ggplot(combined_data_boro, aes(x = fire_rate, y = complaint_rate)) +
     geom_point(size = 3, alpha = 0.7) +
     geom_smooth(method = "lm", se = TRUE) +
     labs(
-      title = paste(b,": Bus Lane and Crash Count"),
-      x = "Bus Lane Rate (per 1000)",
-      y = "Crash Rate (per 1000)"
+      title = paste(b,": Crash Counts and 311 complaint"),
+      x = "fire Rate (per 1000)",
+      y = "311 complaint Rate (per 1000)"
     ) +
     scale_y_continuous(labels = scales::label_number()) + 
     scale_x_continuous(labels = scales::label_number()) +
     theme_minimal()
   pc <- cor.test(
-    combined_data_boro$bus_lane_rate,
-    combined_data_boro$crash_rate,
+    combined_data_boro$fire_rate,
+    combined_data_boro$complaint_rate,
     method = "spearman",
     exact = FALSE
   )
@@ -599,11 +1008,4 @@ for (b in boro <- c("Bronx", "Brooklyn", "Manhattan", "Queens", "Staten Island")
   suppressMessages(print(paste("for borough ", b, ": ", rho_val)))
   suppressMessages(print(pb))
 }
-
-```
-
-```{r}
-
-
-
 ```

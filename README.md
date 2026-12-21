@@ -52,7 +52,7 @@ Some of the raw data files are **not included in this repository because of file
 ## Reproducing the report
 
 1. Download the datasets listed above and place them in the project folder.
-2. Open the report's `.qmd` file in RStudio (or any editor with Quarto installed).
+2. Open the report's `Final Report.qmd` file in RStudio (or any editor with Quarto installed).
 3. Render it with Quarto to produce the PDF report.
 
 The code uses R with the `tidyverse`, `sf`, `scales`, and `knitr` packages.
